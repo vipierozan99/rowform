@@ -105,6 +105,7 @@ class TestFetchAll:
         assert [a.id for a in await engine.fetch_all(query, floor=2)] == [3, 4]
         assert [a.id for a in await engine.fetch_all(query, floor=0)] == [1, 2, 3, 4]
 
+    @pytest.mark.own_cache
     async def test_a_statement_is_compiled_once_per_shape(self, engine):
         await engine.fetch_all(sa.select(Author).where(Author.id == 1))
         before = len(engine._queries)
@@ -451,6 +452,7 @@ class TestColumnDefaults:
             (9, 8, "none"),
         ]
 
+    @pytest.mark.own_cache
     async def test_one_compile_per_key_set(self, stamped):
         before = stamped.cached_statements
         for i in range(3):
