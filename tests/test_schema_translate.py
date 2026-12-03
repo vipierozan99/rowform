@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 import sqlalchemy as sa
 from conftest import engine_at, pg_url, sqlite_url
+from sqlalchemy.engine.interfaces import CacheStats
 
 import rowform as rf
 
@@ -124,13 +125,12 @@ class TestOneStatementManyMaps:
         async with plain.begin(schema_translate_map=HOME) as conn:
             assert len(await conn.fetch_all(ALL)) == 2
 
-    @pytest.mark.own_cache
     async def test_two_maps_share_one_compiled_statement(self, plain):
         """The map is applied when the statement runs, so a tenant per request does
         not mean a compile per request."""
-        default = plain.dialect.default_schema_name
-        before = plain.cached_statements
-        for target in (None, default, None):
+        seen: list[object] = []
+        plain.observer = lambda sql, seconds, rows, cache: seen.append(cache)
+        for target in (None, plain.dialect.default_schema_name, None):
             async with plain.begin(schema_translate_map={"tenant": target}) as conn:
                 assert len(await conn.fetch_all(ALL)) == 2
-        assert plain.cached_statements == before + 1
+        assert seen[1:] == [CacheStats.CACHE_HIT, CacheStats.CACHE_HIT]
