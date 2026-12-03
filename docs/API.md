@@ -261,7 +261,7 @@ order decides: the scope's, then the engine's, then the statement's. A statement
 is compiled once for all maps and the schema filled in per execution, so a tenant
 per request is not a compile per request.
 
-`engine.copy_in` does not read the map: it writes to the schema the table names.
+`copy_in` follows the same map, on the engine and inside a scope.
 
 A `CoreQuery` from `engine.prepare()` is translated if that engine's own options
 carry a map. One prepared without a map and run in a scope that has one is a

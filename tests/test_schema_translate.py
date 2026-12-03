@@ -182,3 +182,35 @@ class TestWhichMapWins:
                 assert await _outcome(lambda: db.fetch_all(statement)) == expected
             winner = MAPS[on_scope] or MAPS[on_engine] or MAPS[on_statement]
             assert expected == ([(1, "a"), (2, "b")] if winner is HOME else "failed")
+
+
+class TestCopyIn:
+    """COPY is not a compiled statement, so nothing above covers it: the schema
+    it writes to is worked out from the same options by hand."""
+
+    @pytest.fixture
+    async def elsewhere(self, plain):
+        """The same table in a second schema that does exist."""
+        if plain.dialect.name != "postgresql":
+            pytest.skip("COPY is a postgres feature")
+        other = REAL.to_metadata(sa.MetaData(), schema="rf_elsewhere")
+        async with plain.sa_engine.begin() as conn:
+            await conn.execute(sa.schema.CreateSchema("rf_elsewhere", if_not_exists=True))
+            await conn.run_sync(other.create)
+        yield other
+        async with plain.sa_engine.begin() as conn:
+            await conn.execute(sa.schema.DropSchema("rf_elsewhere", cascade=True))
+
+    async def test_the_engines_map(self, mapped, elsewhere):
+        assert await mapped.copy_in(ITEMS, [{"id": 3, "name": "c"}]) == 1
+        assert await mapped.fetch_all(sa.select(REAL.c.id)) == [1, 2, 3]
+
+    async def test_a_scopes_map_over_the_engines(self, mapped, elsewhere):
+        async with mapped.begin(schema_translate_map={"tenant": "rf_elsewhere"}) as conn:
+            await conn.copy_in(ITEMS, [{"id": 3, "name": "c"}])
+        assert await mapped.fetch_all(sa.select(elsewhere.c.id)) == [3]
+        assert await mapped.fetch_all(sa.select(REAL.c.id)) == [1, 2]
+
+    async def test_no_map_writes_where_the_table_says(self, plain, elsewhere):
+        await plain.copy_in(elsewhere, [{"id": 3, "name": "c"}])
+        assert await plain.fetch_all(sa.select(elsewhere.c.id)) == [3]

@@ -118,9 +118,15 @@ class Driver(ABC):
     async def execute_many(self, conn: Any, sql: str, params: Sequence[Any]) -> Any: ...
 
     async def copy_in(
-        self, conn: Any, table: sa.Table, columns: Sequence[str], records: Sequence[tuple]
+        self,
+        conn: Any,
+        table: sa.Table,
+        schema: str | None,
+        columns: Sequence[str],
+        records: Sequence[tuple],
     ) -> int:
-        """Per-driver COPY. Default: refused; only postgres has one."""
+        """Per-driver COPY into `schema`, which is the table's own after any
+        `schema_translate_map`. Default: refused; only postgres has one."""
         raise UnsupportedError(
             f"{self.dialect.driver} has no COPY path — that is a postgres feature. "
             f"Use execute_many() instead."
@@ -302,14 +308,14 @@ class AsyncpgDriver(Driver):
                     return
                 yield rows, attributes
 
-    async def copy_in(self, conn, table, columns, records):
+    async def copy_in(self, conn, table, schema, columns, records):
         """asyncpg's binary COPY; it encodes values with the same codecs a query would."""
         # `schema=None` stays unqualified so `search_path` resolves it, as psycopg's does.
         await conn.driver_connection.copy_records_to_table(
             table.name,
             records=records,
             columns=list(columns),
-            schema_name=table.schema,
+            schema_name=schema,
         )
         return len(records)
 
@@ -415,10 +421,12 @@ class PsycopgDriver(Driver):
                     return
                 yield rows, _type_oids(cursor)
 
-    async def copy_in(self, conn, table, columns, records):
+    async def copy_in(self, conn, table, schema, columns, records):
         """`COPY ... FROM STDIN`; identifiers quoted by SQLAlchemy's own preparer."""
         preparer = self.dialect.identifier_preparer
-        target = preparer.format_table(table)
+        target = preparer.format_table(table, use_schema=False)
+        if schema is not None:
+            target = f"{preparer.quote_schema(schema)}.{target}"
         names = ", ".join(preparer.quote(name) for name in columns)
         async with conn.cursor() as cursor, cursor.copy(f"COPY {target} ({names}) FROM STDIN") as copy:
             for record in records:

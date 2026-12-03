@@ -426,7 +426,9 @@ class Connection:
     ) -> int:
         """Bulk-load through the server's COPY path, on this connection."""
         await self._autobegin()
-        return await self._engine._copy_in(self._native, table, rows, columns)
+        return await self._engine._copy_in(
+            self._native, table, rows, columns, self._options()
+        )
 
     def pipeline(self) -> AbstractAsyncContextManager[Any]:
         """psycopg's pipeline mode: statements go out without waiting for each result.

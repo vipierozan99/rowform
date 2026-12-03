@@ -458,9 +458,16 @@ class Engine:
         table: sa.Table,
         rows: Sequence[dict[str, Any]],
         columns: Sequence[str] | None,
+        options: Any = None,
     ) -> int:
         if not rows:
             return 0
+        # COPY is not compiled, so the schema is translated here: `options` are the
+        # connection's, or the engine's for a one-shot, as for a statement.
+        if options is None:
+            options = self.sa_engine.sync_engine.get_execution_options()
+        schema_map = options.get("schema_translate_map") or {}
+        schema = schema_map.get(table.schema, table.schema)
         names = list(columns) if columns is not None else [c.key for c in table.columns]
         selected = [table.columns[name] for name in names]
         processors = [
@@ -479,7 +486,7 @@ class Engine:
         with self._around(label):
             try:
                 copied = await self.driver.copy_in(
-                    conn, table, [c.name for c in selected], records
+                    conn, table, schema, [c.name for c in selected], records
                 )
             except self.driver.errors as err:
                 raise self._wrap(err, conn, label, None)
