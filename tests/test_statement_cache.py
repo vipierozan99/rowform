@@ -23,6 +23,9 @@ from sqlalchemy.orm import Mapped
 
 import rowform
 
+# These count and evict entries, so each test's engine keeps its own cache.
+pytestmark = pytest.mark.own_cache
+
 
 def varied(n: int) -> sa.Select:
     """A statement whose structure — and so whose cache key — differs per `n`."""

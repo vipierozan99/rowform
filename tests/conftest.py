@@ -32,6 +32,7 @@ import re
 import socket
 import sys
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -49,6 +50,39 @@ PG_DSN = os.environ.get(
     "ROWFORM_TEST_DSN",
     "postgresql://postgres:postgres@127.0.0.1:5432/rowform_bench?sslmode=disable",
 )
+
+
+#: One statement cache per driver for the whole run; see `shared_verified_cache`.
+_QUERIES: dict[tuple[str, str], OrderedDict] = {}
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "own_cache: this test asserts on the statement cache, so it gets its own"
+    )
+
+
+@pytest.fixture(autouse=True)
+def shared_verified_cache(request, monkeypatch):
+    """Every engine a test builds verifies its cache hits (`verify_cache=True`) and
+    shares one statement cache per driver with every other test.
+
+    Verification only checks a statement shape the second time it runs, and a test
+    rarely runs one twice. Shared, the whole suite is one long session: a shape any
+    test compiled is checked against every later statement that hits it, so a cache
+    key that leaves something out fails here before it does in a service.
+    """
+    if request.node.get_closest_marker("own_cache"):
+        return
+    init = rf.Engine.__init__
+
+    def shared(self, engine, **kwargs):
+        init(self, engine, **kwargs)
+        self._verify = True
+        key = (self.dialect.name, self.dialect.driver)
+        self._queries = _QUERIES.setdefault(key, self._queries)
+
+    monkeypatch.setattr(rf.Engine, "__init__", shared)
 
 
 def pytest_addoption(parser):
