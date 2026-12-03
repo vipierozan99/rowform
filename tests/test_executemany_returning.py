@@ -159,3 +159,51 @@ class TestReturningAModel:
         authors = (await engine.execute(statement, sets)).scalars().all()
         assert [(a.id, a.name) for a in authors] == [(90, "n0"), (89, "n1"), (88, "n2")]
         assert all(isinstance(a, Author) for a in authors)
+
+
+class TestThePageSize:
+    """`insertmanyvalues_page_size` as an execution option, read where Core reads
+    it: the connection's over the statement's, either over the engine's."""
+
+    STATEMENT = sa.insert(ITEMS).returning(ITEMS.c.name)
+
+    async def _both(self, db, statement, **scope):
+        seen: list[str] = []
+        db.observer = lambda sql, seconds, rows, cache: seen.append(sql)
+        try:
+            async with db.connect(**scope) as conn:
+                await conn.execute(statement, NAMES)
+                await conn.rollback()
+        finally:
+            db.observer = None
+        sent: list[str] = []
+
+        def record(conn, cursor, sql, params, context, executemany):
+            sent.append(sql)
+
+        sync = db.sa_engine.sync_engine
+        sa.event.listen(sync, "before_cursor_execute", record)
+        try:
+            async with db.sa_engine.connect() as conn:
+                await conn.execution_options(**scope)
+                await conn.execute(statement, NAMES)
+                await conn.rollback()
+        finally:
+            sa.event.remove(sync, "before_cursor_execute", record)
+        return seen, sent
+
+    async def test_on_the_statement(self, db):
+        ours, cores = await self._both(
+            db, self.STATEMENT.execution_options(insertmanyvalues_page_size=5)
+        )
+        assert ours == cores
+        assert len(ours) == 1
+
+    async def test_on_the_scope_over_the_statement(self, db):
+        ours, cores = await self._both(
+            db,
+            self.STATEMENT.execution_options(insertmanyvalues_page_size=5),
+            insertmanyvalues_page_size=1,
+        )
+        assert ours == cores
+        assert len(ours) == 5

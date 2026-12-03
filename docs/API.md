@@ -213,11 +213,11 @@ whatever it is given.
 
 An `INSERT ... RETURNING` with many sets returns every row, by Core's
 "insertmanyvalues": it runs as multi-row statements, a page of sets each
-(`create_async_engine(insertmanyvalues_page_size=...)`, 1000 by default), with
+(`insertmanyvalues_page_size`, on `create_async_engine` or as an execution
+option; 1000 by default), with
 the same SQL and the same rows as Core. Rows come back in parameter order only
 with `.returning(..., sort_by_parameter_order=True)`. The observer is called once
-per statement sent. The per-execution `insertmanyvalues_page_size` option is not
-read. An `UPDATE` or `DELETE` with `RETURNING` and many sets is a
+per statement sent. An `UPDATE` or `DELETE` with `RETURNING` and many sets is a
 `StatementError`, as Core refuses it on these dialects. `execute_many()` is
 unchanged: one driver executemany, the driver's report, no rows.
 

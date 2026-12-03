@@ -139,18 +139,21 @@ class Engine:
         """
         return CoreQuery(statement, self.dialect, None, self._schema_map(statement, None))
 
-    def _schema_map(self, statement: Any, options: Any) -> Any:
-        """The `schema_translate_map` in force for `statement`, from the execution
-        options of the connection running it (`options`; the engine's when None)
-        and then the statement's own, in Core's order of precedence.
+    def _option(self, name: str, statement: Any, options: Any) -> Any:
+        """The execution option in force for `statement`, from the options of the
+        connection running it (`options`; the engine's when None) and then the
+        statement's own, in Core's order of precedence.
         """
         if options is None:
             options = self.sa_engine.sync_engine.get_execution_options()
-        if "schema_translate_map" in options:
-            return options["schema_translate_map"]
+        if name in options:
+            return options[name]
         if isinstance(statement, CoreQuery):
             return None
-        return statement.get_execution_options().get("schema_translate_map")
+        return statement.get_execution_options().get(name)
+
+    def _schema_map(self, statement: Any, options: Any) -> Any:
+        return self._option("schema_translate_map", statement, options)
 
     async def _meet_the_server(self) -> None:
         """SQLAlchemy learns the server on a dialect's first connection, and the
@@ -815,6 +818,7 @@ class Engine:
         extracted: Any,
         status: CacheStats | None,
         schema_map: Any,
+        page_size: int | None,
     ) -> Any:
         """`_run` for many parameter sets, by Core's "insertmanyvalues": the INSERT
         is rewritten into multi-row statements, a page of sets each, and their
@@ -832,7 +836,7 @@ class Engine:
                 f"own execute(), or leave the RETURNING out: {query.sql}"
             )
         sql, bound, values = query.bind_many(sets, extracted, schema_map)
-        context = _ManyContext(compiled, values, schema_map)
+        context = _ManyContext(compiled, values, schema_map, page_size)
         batches = self.dialect._deliver_insertmanyvalues_batches(
             None, context, sql, bound, None, context
         )
@@ -953,10 +957,18 @@ class _ManyContext:
     context and from its cursor; one object stands in for both.
     """
 
-    def __init__(self, compiled: Any, values: list[dict[str, Any]], schema_map: Any):
+    def __init__(
+        self,
+        compiled: Any,
+        values: list[dict[str, Any]],
+        schema_map: Any,
+        page_size: int | None,
+    ):
         self.compiled = compiled
         self.compiled_parameters = values
-        self.execution_options = {"schema_translate_map": schema_map or {}}
+        self.execution_options: dict[str, Any] = {"schema_translate_map": schema_map or {}}
+        if page_size is not None:
+            self.execution_options["insertmanyvalues_page_size"] = page_size
         self.description: list[Any] = []
         self.fetched: Any = ()
         self._insertmanyvalues_rows: list[Any] = []

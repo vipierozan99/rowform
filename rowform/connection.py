@@ -198,8 +198,9 @@ class Connection:
             )
         )
         if many and parameters and query.returns_rows:
+            page_size = engine._option("insertmanyvalues_page_size", statement, self._options())
             rows, hydrate = await engine._run_many(
-                query, parameters, self._pinned, extracted, status, schema_map
+                query, parameters, self._pinned, extracted, status, schema_map, page_size
             )
             plan = query.entities
             assert plan is not None  # returns_rows guarantees it
