@@ -61,7 +61,7 @@ class TestAfterTheSchemaChanged:
         await migrate()
         trips, observed = [], []
         db.around = lambda sql: _Counted(trips)
-        db.observer = lambda sql, seconds, rows: observed.append(rows)
+        db.observer = lambda sql, seconds, rows, cache: observed.append(rows)
         assert await db.fetch_all(READ) == [(1, 10)]
         assert observed == [1]
         assert len(trips) == 2 and trips[1] is None

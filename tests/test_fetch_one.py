@@ -20,7 +20,7 @@ import rowform
 def rows_returned(engine):
     """Row counts the driver reported, per statement."""
     seen: list[int | None] = []
-    engine.observer = lambda sql, seconds, rows: seen.append(rows)
+    engine.observer = lambda sql, seconds, rows, cache: seen.append(rows)
     return seen
 
 
@@ -37,7 +37,7 @@ class TestItLimits:
 
     async def test_the_limit_reaches_the_sql(self, engine):
         seen: list[str] = []
-        engine.observer = lambda sql, seconds, rows: seen.append(sql)
+        engine.observer = lambda sql, seconds, rows, cache: seen.append(sql)
         await engine.fetch_one(sa.select(Author))
         assert "LIMIT" in seen[0].upper()
 

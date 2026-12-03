@@ -337,12 +337,16 @@ The innermost scope open in this task (bound scopes included).
 ## `rf.Observer`
 
 ```python
-Observer = Callable[[str, float, int | None], None]
+Observer = Callable[[str, float, int | None, CacheStats | None], None]
 ```
 
-Called after every statement with the SQL, the driver round-trip in seconds, and
-the row count (`None` when none are returned; for `fetch_iter`, once with the
-total). Exceptions propagate. `logging.getLogger("rowform")` logs each compile
+Called after every statement with the SQL, the driver round-trip in seconds, the
+row count (`None` when none are returned; for `fetch_iter`, once with the total),
+and what the statement cache did. That last is SQLAlchemy's
+`sqlalchemy.engine.interfaces.CacheStats`, the value Core puts in
+`context.cache_hit`: `CACHE_HIT`, `CACHE_MISS`, or `NO_CACHE_KEY` for a statement
+compiled on every call. It is `None` where nothing was looked up: a hoisted
+`CoreQuery`, a raw string, a COPY. Exceptions propagate. `logging.getLogger("rowform")` logs each compile
 and each hydrator build (with source) at DEBUG.
 
 ## `rf.Around`
@@ -369,6 +373,21 @@ All inherit `RowformError` and the builtin they replaced.
 | `StatementError` | `ValueError` | right statement, wrong method |
 | `PlanError` | `ValueError` | the result's shape and the plan disagree |
 | `EngineStateError` | `RuntimeError` | an engine one-shot inside a scope; ending a `bind=` transaction |
+
+### `rf.UncacheableStatementWarning`
+
+A `UserWarning`, raised at the line that ran a statement SQLAlchemy gave no cache
+key: it is compiled, and its hydrator built, on every call. The usual causes are
+`inherit_cache = False` on a construct and a column type without `cache_ok = True`;
+SQLAlchemy itself stays silent once either is set to `False`. To fail a test suite
+on one:
+
+```python
+warnings.filterwarnings("error", category=rf.UncacheableStatementWarning)
+```
+
+A statement meant to compile per call (a multi-row `VALUES`) says so by being
+prepared at the call, `await db.execute(db.prepare(stmt))`, which looks nothing up.
 
 Driver errors are not `RowformError`s: they are `sa.exc.DBAPIError` subclasses, as in
 SQLAlchemy (see [Disconnects](#disconnects) and the Errors note below it).

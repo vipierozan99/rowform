@@ -27,6 +27,7 @@ from .errors import (
     PlanError,
     RowformError,
     StatementError,
+    UncacheableStatementWarning,
     UnsupportedError,
 )
 from .model import DEFAULT_TYPE_MAP, Base, ModelMeta, alias, mapped_column, model_for
@@ -56,6 +57,7 @@ __all__ = [
     "PlanError",
     "RowformError",
     "StatementError",
+    "UncacheableStatementWarning",
     "UnsupportedError",
     "View",
     "__version__",

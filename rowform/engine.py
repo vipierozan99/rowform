@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
+import warnings
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import AbstractContextManager, aclosing, asynccontextmanager, nullcontext
@@ -18,6 +20,7 @@ from typing import Any, TypeVar, overload
 
 import sqlalchemy as sa
 from sqlalchemy import Select
+from sqlalchemy.engine.interfaces import CacheStats
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.util import greenlet_spawn
@@ -28,6 +31,7 @@ from .errors import (
     ConfigurationError,
     EngineStateError,
     StatementError,
+    UncacheableStatementWarning,
 )
 from .planner import models_selected
 from .query import CoreQuery, _one_row
@@ -35,9 +39,11 @@ from .query import CoreQuery, _one_row
 _LOG = logging.getLogger("rowform")
 
 
-#: Called after every statement with the SQL, the round-trip seconds, and the row
-#: count (`None` for a statement that returns none).
-Observer = Callable[[str, float, "int | None"], None]
+#: Called after every statement with the SQL, the round-trip seconds, the row
+#: count (`None` for a statement that returns none), and what the statement cache
+#: did, in SQLAlchemy's `CacheStats` (`None` where nothing was looked up: a hoisted
+#: `CoreQuery`, a raw string, a COPY).
+Observer = Callable[[str, float, "int | None", "CacheStats | None"], None]
 
 #: Called with the SQL of every driver round trip; the context manager it returns is
 #: entered before the statement goes out and exited when the driver answers or
@@ -128,8 +134,10 @@ class Engine:
         """
         return CoreQuery(statement, self.dialect)
 
-    def _query_for(self, statement: Any, params: Any = None) -> tuple[CoreQuery[Any], Any]:
-        """The compiled query, plus this statement's own cache key.
+    def _query_for(
+        self, statement: Any, params: Any = None
+    ) -> tuple[CoreQuery[Any], Any, CacheStats | None]:
+        """The compiled query, this statement's own cache key, and what the cache did.
 
         The structural cache key ignores literals, so the cached compiled object holds
         the *first* statement's; the caller's travel separately on its `CacheKey`
@@ -151,23 +159,32 @@ class Engine:
                     f"{self.dialect.driver}; the compiled SQL would use the wrong "
                     f"paramstyle. prepare() the statement on this engine."
                 )
-            return statement, None
+            return statement, None, None
         column_keys = _column_keys(statement, params)
         cache_key = statement._generate_cache_key()
         if cache_key is None:
             # Uncacheable construct (e.g. `postgresql.insert()`, `inherit_cache=False`):
             # compile fresh; the compiled object then holds this statement's literals.
-            return CoreQuery(statement, self.dialect, column_keys), None
+            query = CoreQuery(statement, self.dialect, column_keys)
+            warnings.warn(
+                f"SQLAlchemy gave this statement no cache key, so it is compiled on "
+                f"every call: {query.sql}",
+                UncacheableStatementWarning,
+                stacklevel=_frames_to_caller(),
+            )
+            return query, None, CacheStats.NO_CACHE_KEY
         queries = self._queries
         key = (cache_key.key, column_keys, models_selected(statement))
         query = queries.get(key)
+        status = CacheStats.CACHE_HIT
         if query is None:
+            status = CacheStats.CACHE_MISS
             query = queries[key] = CoreQuery(statement, self.dialect, column_keys)
             if self._cache_size is not None and len(queries) > self._cache_size:
                 queries.popitem(last=False)
         else:
             queries.move_to_end(key)
-        return query, cache_key
+        return query, cache_key, status
 
     @property
     def cached_statements(self) -> int:
@@ -217,8 +234,10 @@ class Engine:
         would discard it.
         """
         self._reject_if_in_transaction("fetch_all")
-        query, extracted = self._require_rows(statement, params)
-        rows, hydrate = await self._run(query, params, self._acquire_for(query), extracted)
+        query, extracted, status = self._require_rows(statement, params)
+        rows, hydrate = await self._run(
+            query, params, self._acquire_for(query), extracted, status
+        )
         return hydrate(rows)
 
     @overload
@@ -270,7 +289,7 @@ class Engine:
         """
         if chunk < 1:
             raise ConfigurationError(f"chunk must be at least 1, got {chunk}")
-        query, extracted = self._require_rows(statement, params)
+        query, extracted, status = self._require_rows(statement, params)
         if acquire is None:
             acquire = self._acquire_for(query, stream=True)
         sql, bound = query.bind(params, extracted)
@@ -289,7 +308,7 @@ class Engine:
         finally:
             # One call per stream, rows actually delivered, consumer time included;
             # in `finally` so an abandoned iteration is still reported.
-            self._observe(observer, sql, start, total)
+            self._observe(observer, sql, start, total, status)
 
     @overload
     async def fetch_one(self, statement: CoreQuery[R], **params: Any) -> R | None: ...
@@ -322,8 +341,10 @@ class Engine:
         row, narrow the statement with `with_only_columns` instead.
         """
         self._reject_if_in_transaction("fetch_one")
-        query, extracted = self._require_rows(_one_row(statement), params)
-        rows, hydrate = await self._run(query, params, self._acquire_for(query), extracted)
+        query, extracted, status = self._require_rows(_one_row(statement), params)
+        rows, hydrate = await self._run(
+            query, params, self._acquire_for(query), extracted, status
+        )
         hydrated = hydrate(rows)
         return hydrated[0] if hydrated else None
 
@@ -687,18 +708,25 @@ class Engine:
 
     # --- shared plumbing ----------------------------------------------------
 
-    def _require_rows(self, statement: Any, params: Any = None) -> tuple[CoreQuery[Any], Any]:
-        query, extracted = self._query_for(statement, params)
+    def _require_rows(
+        self, statement: Any, params: Any = None
+    ) -> tuple[CoreQuery[Any], Any, CacheStats | None]:
+        query, extracted, status = self._query_for(statement, params)
         if not query.returns_rows:
             raise StatementError(
                 "this statement produces no rows; hydrating it would return [] and "
                 "look like 'nothing matched'. Use execute() for it, or add "
                 "returning(...)."
             )
-        return query, extracted
+        return query, extracted, status
 
     async def _run(
-        self, query: CoreQuery[Any], params: dict[str, Any], acquire: Any, extracted: Any = None
+        self,
+        query: CoreQuery[Any],
+        params: dict[str, Any],
+        acquire: Any,
+        extracted: Any = None,
+        status: CacheStats | None = None,
     ) -> Any:
         """Execute and return `(rows, hydrator)`. The hydrator is checked against the
         driver's description whenever there is one: postgres `Numeric` needs the DBAPI
@@ -715,7 +743,7 @@ class Engine:
             if description is None
             else query.hydrator(self.dialect, description, self.driver.type_codes)
         )
-        self._observe(observer, sql, start, len(rows))
+        self._observe(observer, sql, start, len(rows), status)
         return rows, hydrate
 
     async def _fetch(self, conn: Any, sql: str, bound: Any, describe: bool) -> Any:
@@ -744,7 +772,7 @@ class Engine:
                 raise self._wrap(err, conn, sql, bound)
 
     def _chunks(self, query: CoreQuery[Any], params: dict[str, Any], extracted: Any,
-                default_chunk: int, acquire: Any) -> Any:
+                default_chunk: int, acquire: Any, status: CacheStats | None = None) -> Any:
         """A factory of async chunk iterators for `Connection.stream()`, sized by what
         SQLAlchemy asks for (`partitions(50)`) or the caller's `chunk=`.
         """
@@ -765,7 +793,7 @@ class Engine:
                     hydrate = query.hydrator(self.dialect, description, self.driver.type_codes)
                     total += len(rows)
                     yield hydrate(rows)
-            self._observe(observer, sql, start, total)
+            self._observe(observer, sql, start, total, status)
 
         return chunks
 
@@ -792,13 +820,30 @@ class Engine:
                         raise self._wrap(err, conn, sql, bound)
                 yield batch
 
-    def _observe(self, observer: Observer | None, sql: str, start: float, rows: int | None) -> None:
+    def _observe(
+        self,
+        observer: Observer | None,
+        sql: str,
+        start: float,
+        rows: int | None,
+        status: CacheStats | None = None,
+    ) -> None:
         """Hand one completed statement to `observer`. Captured by the caller at start,
         not re-read here, so an observer attached mid-statement cannot see a 0.0 start.
         Timing is the driver round trip, not hydration.
         """
         if observer is not None:
-            observer(sql, perf_counter() - start, rows)
+            observer(sql, perf_counter() - start, rows, status)
+
+
+def _frames_to_caller() -> int:
+    """The `stacklevel` that makes a warning name the line outside rowform that ran
+    the statement; the depth differs per entry point.
+    """
+    frame, level = sys._getframe(1), 1
+    while frame.f_back is not None and frame.f_globals.get("__package__") == __package__:
+        frame, level = frame.f_back, level + 1
+    return level
 
 
 def _column_keys(statement: Any, params: Any) -> tuple[str, ...] | None:
