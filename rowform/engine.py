@@ -35,6 +35,7 @@ from .errors import (
 )
 from .planner import models_selected
 from .query import CoreQuery, _one_row
+from .verify import verify
 
 _LOG = logging.getLogger("rowform")
 
@@ -74,6 +75,7 @@ class Engine:
         observer: Observer | None = None,
         around: Around | None = None,
         cache_size: int | None = DEFAULT_CACHE_SIZE,
+        verify_cache: bool = False,
     ):
         if cache_size is not None and cache_size < 1:
             raise ConfigurationError(
@@ -95,6 +97,9 @@ class Engine:
         #: Reassignable like `observer`; see `Around`.
         self.around = around
         self._cache_size = cache_size
+        #: For a test suite: every cache hit is compared with a fresh compile of
+        #: the statement that hit (`verify.py`).
+        self._verify = verify_cache
         self._queries: OrderedDict[Any, CoreQuery[Any]] = OrderedDict()
 
     @property
@@ -184,6 +189,8 @@ class Engine:
                 queries.popitem(last=False)
         else:
             queries.move_to_end(key)
+            if self._verify:
+                verify(query, CoreQuery(statement, self.dialect, column_keys), cache_key)
         return query, cache_key, status
 
     @property

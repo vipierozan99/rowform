@@ -36,6 +36,12 @@ class PlanError(RowformError, ValueError):
     """rowform cannot say what this statement's rows mean, or the driver's column count disagrees."""
 
 
+class CacheMismatchError(RowformError, RuntimeError):
+    """Under `Engine(verify_cache=True)`: a statement hit the cache, and the entry
+    is not what the statement compiles to on its own.
+    """
+
+
 class UncacheableStatementWarning(UserWarning):
     """SQLAlchemy gave this statement no cache key, so it is compiled, and its
     hydrator built, on every call. A warning and not an error because some

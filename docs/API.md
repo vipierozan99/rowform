@@ -112,7 +112,7 @@ literals inlined; `DROP VIEW IF EXISTS`, no `CASCADE`.
 
 ```python
 class Engine:
-    def __init__(self, engine: AsyncEngine, *, observer: Observer | None = None, around: Around | None = None, cache_size: int | None = 500): ...
+    def __init__(self, engine: AsyncEngine, *, observer: Observer | None = None, around: Around | None = None, cache_size: int | None = 500, verify_cache: bool = False): ...
 ```
 
 Wraps a SQLAlchemy `AsyncEngine` — never opens, pools or disposes one. The driver
@@ -128,6 +128,19 @@ rowform.
 
 Attributes: `sa_engine`, `dialect` (the engine's own, `initialize()`d), `driver`,
 `observer` and `around` (both reassignable), `cached_statements`.
+
+`verify_cache=True` is for a test suite. SQLAlchemy's cache key is structural, and
+a statement that hits the cache runs the first statement's SQL and decodes rows
+with the first statement's types. A construct with `inherit_cache = True`, or a
+type with `cache_ok = True`, that keeps state outside the key therefore gets
+another statement's behaviour, silently. With this on, every hit is compared with
+a fresh compile of the statement that hit — SQL, literal values, the state of each
+bind and result type, the row shape — and a difference raises `CacheMismatchError`
+naming it. It costs one compile per statement, so leave it off in a service.
+
+It compares all of a type's attributes, so two types that differ only in state
+that cannot matter are reported too, and state held inside a SQLAlchemy object
+(an expression stored on a type) is not compared.
 
 ### One-shot reads
 
@@ -373,6 +386,7 @@ All inherit `RowformError` and the builtin they replaced.
 | `StatementError` | `ValueError` | right statement, wrong method |
 | `PlanError` | `ValueError` | the result's shape and the plan disagree |
 | `EngineStateError` | `RuntimeError` | an engine one-shot inside a scope; ending a `bind=` transaction |
+| `CacheMismatchError` | `RuntimeError` | under `verify_cache=True`, a cache hit that is not what the statement compiles to |
 
 ### `rf.UncacheableStatementWarning`
 

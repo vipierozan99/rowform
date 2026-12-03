@@ -21,6 +21,7 @@ from .connection import Connection, active_connection
 from .drivers import Driver, driver_for
 from .engine import Around, Engine, Observer
 from .errors import (
+    CacheMismatchError,
     ConfigurationError,
     DeclarationError,
     EngineStateError,
@@ -42,6 +43,7 @@ __all__ = [
     "DEFAULT_TYPE_MAP",
     "Around",
     "Base",
+    "CacheMismatchError",
     "ConfigurationError",
     "Connection",
     "CoreQuery",
