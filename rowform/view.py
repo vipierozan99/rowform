@@ -13,8 +13,6 @@ from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy import event
-from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.schema import ExecutableDDLElement
 from sqlalchemy.sql.base import SchemaEventTarget
 
 from .errors import DeclarationError
@@ -32,28 +30,20 @@ class View(sa.Table):
     definition: Any
 
 
-class CreateView(ExecutableDDLElement):
-    """`CREATE VIEW name AS <select>`, literals inlined: a view takes no parameters."""
+class CreateView(sa.schema.CreateView):
+    """`CREATE VIEW name AS <select>` for a declared view, literals inlined: a view
+    takes no parameters. SQLAlchemy's construct, built from the view.
+    """
 
     def __init__(self, view: View):
-        self.view = view
+        super().__init__(view.definition, view.name, schema=view.schema)
 
 
-class DropView(ExecutableDDLElement):
+class DropView(sa.schema.DropView):
+    """`DROP VIEW IF EXISTS name`."""
+
     def __init__(self, view: View):
-        self.view = view
-
-
-@compiles(CreateView)
-def _create_view(element: CreateView, compiler: Any, **kw: Any) -> str:
-    name = compiler.preparer.format_table(element.view)
-    select = compiler.sql_compiler.process(element.view.definition, literal_binds=True)
-    return f"CREATE VIEW {name} AS {select}"
-
-
-@compiles(DropView)
-def _drop_view(element: DropView, compiler: Any, **kw: Any) -> str:
-    return f"DROP VIEW IF EXISTS {compiler.preparer.format_table(element.view)}"
+        super().__init__(view, if_exists=True)
 
 
 def view(name: str, metadata: sa.MetaData, select: Any, *, schema: str | None = None) -> View:
