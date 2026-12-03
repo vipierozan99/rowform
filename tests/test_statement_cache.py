@@ -19,6 +19,7 @@ import pytest
 import sqlalchemy as sa
 from conftest import Author, seed, sqlite_db, sqlite_url
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.orm import Mapped
 
 import rowform
 
@@ -93,7 +94,7 @@ class TestEvictionOrder:
         await db.fetch_all(a)  # A is now the most recently used
         await db.fetch_all(c)  # evicts one
 
-        keys = list(db._queries)
+        keys = [key[0] for key in db._queries]
         assert a._generate_cache_key().key in keys, "the hot statement was evicted"
         assert b._generate_cache_key().key not in keys
         assert c._generate_cache_key().key in keys
@@ -208,3 +209,47 @@ class TestTheFloorIsWhereCacheKeysStoppedColliding:
         correlated = sa.select(self.T.c.id, inner().scalar_subquery())
         uncorrelated = sa.select(self.T.c.id, inner().correlate(None).scalar_subquery())
         assert self.key(correlated) != self.key(uncorrelated)
+
+
+class _Shadow(rowform.Base):
+    """Author's columns under another class: what a second model over one view is."""
+
+    metadata = sa.MetaData()
+    __tablename__ = "t_shadow"
+
+    id: Mapped[int] = rowform.mapped_column(primary_key=True)
+    name: Mapped[str]
+    active: Mapped[bool]
+
+
+def authors() -> sa.Subquery:
+    return sa.select(Author).subquery("recent")
+
+
+class TestTheDeclaredModelIsNotInTheCacheKey:
+    """`alias(Model, of=subquery)` records the model beside the subquery. Two
+    statements that differ only in that share one cache key; they must not share a
+    row shape.
+    """
+
+    async def test_a_declared_subquery_after_an_undeclared_one(self, engine):
+        plain = await engine.fetch_all(sa.select(authors()).order_by("id"))
+        declared = await engine.fetch_all(
+            sa.select(rowform.alias(Author, of=authors())).order_by("id")
+        )
+        assert isinstance(plain[0], tuple)
+        assert isinstance(declared[0], Author), "hydrated with the undeclared plan"
+
+    async def test_an_undeclared_subquery_after_a_declared_one(self, engine):
+        declared = await engine.fetch_all(
+            sa.select(rowform.alias(Author, of=authors())).order_by("id")
+        )
+        plain = await engine.fetch_all(sa.select(authors()).order_by("id"))
+        assert isinstance(declared[0], Author)
+        assert isinstance(plain[0], tuple), "hydrated with the declared plan"
+
+    async def test_two_models_declared_over_the_same_subquery(self, engine):
+        first = await engine.fetch_all(sa.select(rowform.alias(Author, of=authors())))
+        second = await engine.fetch_all(sa.select(rowform.alias(_Shadow, of=authors())))
+        assert type(first[0]) is Author
+        assert type(second[0]) is _Shadow

@@ -130,6 +130,14 @@ def _raw(stmt: Any) -> Any:
     return raw
 
 
+def models_selected(stmt: Any) -> tuple[Any, ...]:
+    """The model each selected from clause yields, in order. `alias(of=...)` records
+    it beside the subquery, where SQLAlchemy's cache key does not see it, so two
+    statements with one key can still differ in this.
+    """
+    return tuple(model_for(element) for element in _raw(stmt) if isinstance(element, FromClause))
+
+
 def _entity_starts(stmt: Any) -> set[int]:
     """Selected-column indices where a whole from clause was selected. Only the raw
     select list (`_raw_columns`, or `_returning` for a write) can tell a model
