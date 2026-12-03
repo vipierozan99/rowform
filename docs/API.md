@@ -256,9 +256,12 @@ with `bind=` and a connection from another driver are both `ConfigurationError`.
 Honoured as Core honours it, from the execution options in force: the wrapped
 engine's (`create_async_engine(url, execution_options={...})`), a scope's
 (`engine.begin(schema_translate_map={...})`, or the connection or session passed
-to `bind=`), or the statement's own. A statement is compiled once for all maps
-and the schema filled in per execution, so a tenant per request is not a compile
-per request.
+to `bind=`), or the statement's own. Where more than one carries a map, Core's
+order decides: the scope's, then the engine's, then the statement's. A statement
+is compiled once for all maps and the schema filled in per execution, so a tenant
+per request is not a compile per request.
+
+`engine.copy_in` does not read the map: it writes to the schema the table names.
 
 A `CoreQuery` from `engine.prepare()` is translated if that engine's own options
 carry a map. One prepared without a map and run in a scope that has one is a
@@ -423,7 +426,7 @@ SQLAlchemy (see [Disconnects](#disconnects) and the Errors note below it).
 
 | | |
 |---|---|
-| `rf.CoreQuery` | one statement compiled for one dialect: `.sql`, `.returns_rows`, `.is_select`, `.entities`, `.bind(params, extracted)`, `.hydrator(dialect, description, type_codes)` |
+| `rf.CoreQuery` | one statement compiled for one dialect: `.sql`, `.returns_rows`, `.is_select`, `.entities`, `.bind(params, extracted, schema_map)`, `.hydrator(dialect, description, type_codes)` |
 | `rf.plan(statement) -> Plan` | what the rows mean: a from clause selected whole is a model, anything else a scalar (a bare `text()` included); a hand-listed full column list stays scalars. `Plan.wrap` is true at two or more entities |
 | `rf.compile_hydrator(plan, dialect, coltypes)` | the generated `rows -> list` function; source on `__source__`; `PlanError` if the column counts disagree |
 | `rf.result_processor(column, dialect, coltype)` | the dialect-adapted type's decoder, or `None` for a bare store |

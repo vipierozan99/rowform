@@ -65,7 +65,7 @@ class CoreQuery(Generic[R]):
         linting = dialect.compiler_linting | compiler.WARN_LINTING
         keys = list(column_keys) if column_keys is not None else None
         #: Compiled under a `schema_translate_map`: the SQL holds a placeholder per
-        #: schema, filled in for each execution (`Translated`). Which map it was
+        #: schema, which `bind()` fills in for each execution. Which map it was
         #: does not matter, only whether it names the default schema, as in Core.
         self._translates = bool(schema_map)
         options = {"column_keys": keys, "linting": linting}
@@ -118,7 +118,10 @@ class CoreQuery(Generic[R]):
         return self._plan
 
     def bind(
-        self, params: dict[str, Any] | None = None, extracted: Any = None
+        self,
+        params: dict[str, Any] | None = None,
+        extracted: Any = None,
+        schema_map: Any = None,
     ) -> tuple[str, Any]:
         """Keyword arguments -> `(sql, parameters)` in the driver's own shape.
 
@@ -128,7 +131,10 @@ class CoreQuery(Generic[R]):
         first statement's `50`. Values go through SQLAlchemy's bind processors, an
         expanding `IN` is rewritten into the SQL string, and the shape (tuple or dict)
         follows the dialect's paramstyle. Positional order always comes from
-        `positiontup`, never from the caller.
+        `positiontup`, never from the caller. `schema_map` is this execution's
+        `schema_translate_map`, for a query compiled under one: the cached query is
+        shared by every map, so the schema is written in here, as Core's execution
+        does (`_render_schema_translates`, SQLAlchemy-private).
         """
         compiled = self._compiled
         literals, collected = None, self._collected
@@ -144,13 +150,16 @@ class CoreQuery(Generic[R]):
 
         if self._expanding:
             state = compiled._process_parameters_for_postcompile(values)
-            return state.statement, self._shape(
+            sql, bound = state.statement, self._shape(
                 state.parameters,
                 {**compiled._bind_processors, **state.processors},
                 tuple(state.positiontup or ()),
             )
-
-        return self.sql, self._shape(values, compiled._bind_processors, self._keys)
+        else:
+            sql, bound = self.sql, self._shape(values, compiled._bind_processors, self._keys)
+        if self._translates:
+            sql = compiled.preparer._render_schema_translates(sql, schema_map or {})
+        return sql, bound
 
     def _shape(self, values: dict[str, Any], processors: Any, keys: tuple[str, ...]) -> Any:
         if self._positional:
@@ -187,30 +196,6 @@ class CoreQuery(Generic[R]):
 
     def __repr__(self) -> str:
         return f"<CoreQuery {self.sql!r} {self._plan!r}>"
-
-
-class Translated:
-    """A `CoreQuery` compiled under a `schema_translate_map`, for one execution: the
-    cached query is shared by every map, so the map travels beside it, and `bind()`
-    fills the schema placeholders in as Core's execution does
-    (`_render_schema_translates`, SQLAlchemy-private).
-    """
-
-    __slots__ = ("_query", "_schema_map")
-
-    def __init__(self, query: CoreQuery[Any], schema_map: Any):
-        self._query = query
-        self._schema_map = schema_map
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._query, name)
-
-    def bind(
-        self, params: dict[str, Any] | None = None, extracted: Any = None
-    ) -> tuple[str, Any]:
-        sql, bound = self._query.bind(params, extracted)
-        render = self._query._compiled.preparer._render_schema_translates
-        return render(sql, self._schema_map), bound
 
 
 def _prefetch_defaults(compiled: Any) -> tuple[Any, ...]:

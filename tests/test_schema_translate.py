@@ -134,3 +134,51 @@ class TestOneStatementManyMaps:
             async with plain.begin(schema_translate_map={"tenant": target}) as conn:
                 assert len(await conn.fetch_all(ALL)) == 2
         assert seen[1:] == [CacheStats.CACHE_HIT, CacheStats.CACHE_HIT]
+
+
+#: A map that sends the table somewhere it is not, so the map in force shows in
+#: whether the statement runs at all.
+LOST = {"tenant": "nowhere"}
+MAPS = {"none": None, "home": HOME, "lost": LOST}
+
+
+async def _outcome(run):
+    try:
+        return await run()
+    except sa.exc.DBAPIError:
+        return "failed"
+
+
+@pytest.mark.parametrize("on_statement", MAPS)
+@pytest.mark.parametrize("on_scope", MAPS)
+@pytest.mark.parametrize("on_engine", MAPS)
+class TestWhichMapWins:
+    """The engine, the connection and the statement can each carry a map. Core
+    lets the connection's override the statement's, and a connection starts from
+    its engine's; rowform has to pick the same one or the two disagree about
+    which schema a query reads."""
+
+    async def test_as_core_does(self, url, plain, on_engine, on_scope, on_statement):
+        options = {"schema_translate_map": MAPS[on_engine]} if MAPS[on_engine] else {}
+        scope = {"schema_translate_map": MAPS[on_scope]} if MAPS[on_scope] else {}
+        statement = ALL
+        if MAPS[on_statement]:
+            statement = ALL.execution_options(schema_translate_map=MAPS[on_statement])
+
+        async with engine_at(url, execution_options=options) as db:
+
+            async def core():
+                async with db.sa_engine.connect() as conn:
+                    await conn.execution_options(**scope)
+                    return [tuple(row) for row in await conn.execute(statement)]
+
+            async def scoped():
+                async with db.begin(**scope) as conn:
+                    return await conn.fetch_all(statement)
+
+            expected = await _outcome(core)
+            assert await _outcome(scoped) == expected
+            if not scope:
+                assert await _outcome(lambda: db.fetch_all(statement)) == expected
+            winner = MAPS[on_scope] or MAPS[on_engine] or MAPS[on_statement]
+            assert expected == ([(1, "a"), (2, "b")] if winner is HOME else "failed")
