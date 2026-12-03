@@ -30,7 +30,7 @@ transactions. rowform takes the driver's rows and fills dataclasses with a
 generated function — no `Row`, no `Session`, no instance state.
 
 > **Status: early.** Tested against sqlite, asyncpg and psycopg; benchmarked;
-> not on PyPI; never run in production. Requires `sqlalchemy>=2.0.18,<2.1`.
+> not on PyPI; never run in production. Requires `sqlalchemy>=2.1.9,<2.2`.
 
 ## Why
 
@@ -159,7 +159,7 @@ recipe, the gates and the lessons are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md
 ## What it costs
 
 - **SQLAlchemy is a hard dependency**, and rowform reads its private compiler and
-  result internals (listed in `pyproject.toml`), hence the `<2.1` pin.
+  result internals (listed in `pyproject.toml`), hence the `<2.2` pin.
 - **Every model carries a metaclass**, so `class User(Base, ABC)` and `Protocol`
   mixing raise `TypeError`. A decorator would compose but erases field types.
 - **No relationships, no unit of work.** You write every join; insert ordering and

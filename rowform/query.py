@@ -28,6 +28,7 @@ class CoreQuery(Generic[R]):
 
     __slots__ = (
         "_codes",
+        "_collected",
         "_compiled",
         "_described",
         "_expanding",
@@ -51,6 +52,9 @@ class CoreQuery(Generic[R]):
         # statement's literals (`extracted_parameters`). `column_keys`, as Core
         # passes them, limit an INSERT/UPDATE to the columns the caller supplies.
         cache_key = statement._generate_cache_key()
+        # What `.params()` set lives on the cache key, not in the statement's bind
+        # parameters, and a statement compiled with its key does not keep it.
+        self._collected = cache_key.params if cache_key is not None else None
         # The engine's `enable_from_linting`, as Core's execute applies it: a
         # cartesian product warns once per compiled shape.
         linting = dialect.compiler_linting | compiler.WARN_LINTING
@@ -110,7 +114,7 @@ class CoreQuery(Generic[R]):
     ) -> tuple[str, Any]:
         """Keyword arguments -> `(sql, parameters)` in the driver's own shape.
 
-        `extracted` carries the *calling* statement's literals and is required for a
+        `extracted` is the *calling* statement's cache key and is required for a
         query that came out of the cache: statements differing only in literals share
         one compiled object, so without it `values(id=51)` would silently run with the
         first statement's `50`. Values go through SQLAlchemy's bind processors, an
@@ -119,8 +123,13 @@ class CoreQuery(Generic[R]):
         `positiontup`, never from the caller.
         """
         compiled = self._compiled
+        literals, collected = None, self._collected
+        if extracted is not None:
+            literals, collected = extracted.bindparams, extracted.params
+        if collected:
+            params = {**collected, **(params or {})}
         values = compiled.construct_params(
-            params or None, extracted_parameters=extracted, escape_names=False
+            params or None, extracted_parameters=literals, escape_names=False
         )
         if self._prefetch:
             _fill_defaults(self._prefetch, values, params or {})

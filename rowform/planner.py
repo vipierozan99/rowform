@@ -33,7 +33,7 @@ class Plan:
         self.columns = columns
         # One entity yields that entity, two or more a tuple. Arity alone decides
         # because arity is all a checker can see: `select(User)` and
-        # `select(User.name)` are both `Select[tuple[X]]`.
+        # `select(User.name)` are both `Select[X]`.
         self.wrap = len(entities) != 1
 
     def __repr__(self) -> str:

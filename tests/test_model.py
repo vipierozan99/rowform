@@ -809,7 +809,7 @@ class TestAliasOf:
 
     def test_an_extra_column_is_refused(self):
         """`select()` expands every column of a from clause, so an extra one
-        would hydrate as `(Author, int)` while still typed `Select[tuple[Author]]`."""
+        would hydrate as `(Author, int)` while still typed `Select[Author]`."""
         ranked = sa.select(
             Author, sa.func.row_number().over(order_by=Author.id).label("rk")
         ).subquery()
