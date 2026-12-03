@@ -66,6 +66,7 @@ class TestManyReadsAtOnce:
         for rows in batches[2::3]:
             assert all(isinstance(a, Author) and isinstance(b, Book) for a, b in rows)
 
+    @pytest.mark.own_cache
     async def test_the_cache_ends_with_one_entry_per_statement(self, sqlite_path):
         """`_query_for` is synchronous from lookup to insert, so concurrent
         callers cannot both miss and both compile. Asserted as a count because

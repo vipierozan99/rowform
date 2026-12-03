@@ -234,6 +234,7 @@ class TestAround:
 
 
 class TestLogging:
+    @pytest.mark.own_cache
     async def test_compiling_and_hydrating_are_logged_at_debug(self, sqlite_path, caplog):
         async with sqlite_db(sqlite_path) as db:
             await seed(db)
@@ -244,6 +245,7 @@ class TestLogging:
         assert any("compiled:" in m for m in messages)
         assert any("hydrator built:" in m for m in messages)
 
+    @pytest.mark.own_cache
     async def test_the_logged_hydrator_is_the_generated_source(self, sqlite_path, caplog):
         """The codegen is inspectable from a log, not only from `__source__`."""
         async with sqlite_db(sqlite_path) as db:
@@ -287,6 +289,7 @@ def statuses(engine):
     return seen
 
 
+@pytest.mark.own_cache
 class TestTheObserverIsToldWhatTheCacheDid:
     """In SQLAlchemy's own words (`CacheStats`, what `context.cache_hit` holds), so a
     span attribute means the same on a Core statement and a rowform one."""

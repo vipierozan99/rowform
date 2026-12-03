@@ -120,6 +120,7 @@ class TestWhatItLeavesAlone:
             stmt = sa.select(sa.type_coerce(Author.name, Prefixed("a-"))).where(Author.id == 1)
             assert await db.fetch_all(stmt) == ["a-ada"]
 
+    @pytest.mark.own_cache
     async def test_it_is_off_unless_asked_for(self, engine):
         """The hazard itself, unverified: the second statement runs the first's SQL."""
         first = sa.select(Shifted(1)).select_from(Author.__table__).limit(1)
