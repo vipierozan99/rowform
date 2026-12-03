@@ -137,11 +137,33 @@ class Engine:
         `fetch_all` does this for you and caches the result under SQLAlchemy's
         structural cache key; hoisting a `CoreQuery` only saves that lookup.
         """
-        return CoreQuery(statement, self.dialect)
+        return CoreQuery(statement, self.dialect, None, self._schema_map(statement, None))
+
+    def _schema_map(self, statement: Any, options: Any) -> Any:
+        """The `schema_translate_map` in force for `statement`, from the execution
+        options of the connection running it (`options`; the engine's when None)
+        and then the statement's own, in Core's order of precedence.
+        """
+        if options is None:
+            options = self.sa_engine.sync_engine.get_execution_options()
+        if "schema_translate_map" in options:
+            return options["schema_translate_map"]
+        if isinstance(statement, CoreQuery):
+            return None
+        return statement.get_execution_options().get("schema_translate_map")
+
+    async def _know_default_schema(self, statement: Any) -> None:
+        """A map that sends a schema to the default one needs the default's name,
+        which SQLAlchemy learns on a dialect's first connection. A one-shot compiles
+        before it checks one out, so the first on a new engine opens one for that.
+        """
+        if self._schema_map(statement, None):
+            async with self.sa_engine.connect():
+                pass
 
     def _query_for(
-        self, statement: Any, params: Any = None
-    ) -> tuple[CoreQuery[Any], Any, CacheStats | None]:
+        self, statement: Any, params: Any = None, options: Any = None
+    ) -> tuple[CoreQuery[Any], Any, CacheStats | None, Any]:
         """The compiled query, this statement's own cache key, and what the cache did.
 
         The structural cache key ignores literals, so the cached compiled object holds
@@ -164,34 +186,44 @@ class Engine:
                     f"{self.dialect.driver}; the compiled SQL would use the wrong "
                     f"paramstyle. prepare() the statement on this engine."
                 )
-            return statement, None, None
+            schema_map = self._schema_map(statement, options)
+            if schema_map and not statement._translates:
+                raise ConfigurationError(
+                    "this CoreQuery was prepared without a schema_translate_map and "
+                    "is running under one; its SQL already names the schema, so the "
+                    "map cannot apply. prepare() it on an engine whose execution "
+                    "options carry the map, or pass the statement itself."
+                )
+            return statement, None, None, schema_map
+        schema_map = self._schema_map(statement, options)
         column_keys = _column_keys(statement, params)
         cache_key = statement._generate_cache_key()
         if cache_key is None:
             # Uncacheable construct (e.g. `postgresql.insert()`, `inherit_cache=False`):
             # compile fresh; the compiled object then holds this statement's literals.
-            query = CoreQuery(statement, self.dialect, column_keys)
+            query = CoreQuery(statement, self.dialect, column_keys, schema_map)
             warnings.warn(
                 f"SQLAlchemy gave this statement no cache key, so it is compiled on "
                 f"every call: {query.sql}",
                 UncacheableStatementWarning,
                 stacklevel=_frames_to_caller(),
             )
-            return query, None, CacheStats.NO_CACHE_KEY
+            return query, None, CacheStats.NO_CACHE_KEY, schema_map
         queries = self._queries
-        key = (cache_key.key, column_keys, models_selected(statement))
+        key = (cache_key.key, column_keys, models_selected(statement), bool(schema_map))
         query = queries.get(key)
         status = CacheStats.CACHE_HIT
         if query is None:
             status = CacheStats.CACHE_MISS
-            query = queries[key] = CoreQuery(statement, self.dialect, column_keys)
+            query = queries[key] = CoreQuery(statement, self.dialect, column_keys, schema_map)
             if self._cache_size is not None and len(queries) > self._cache_size:
                 queries.popitem(last=False)
         else:
             queries.move_to_end(key)
             if self._verify:
-                verify(query, CoreQuery(statement, self.dialect, column_keys), cache_key)
-        return query, cache_key, status
+                fresh = CoreQuery(statement, self.dialect, column_keys, schema_map)
+                verify(query, fresh, cache_key)
+        return query, cache_key, status, schema_map
 
     @property
     def cached_statements(self) -> int:
@@ -241,9 +273,11 @@ class Engine:
         would discard it.
         """
         self._reject_if_in_transaction("fetch_all")
-        query, extracted, status = self._require_rows(statement, params)
+        if self.dialect.default_schema_name is None:
+            await self._know_default_schema(statement)
+        query, extracted, status, schema_map = self._require_rows(statement, params)
         rows, hydrate = await self._run(
-            query, params, self._acquire_for(query), extracted, status
+            query, params, self._acquire_for(query), extracted, status, schema_map
         )
         return hydrate(rows)
 
@@ -296,10 +330,12 @@ class Engine:
         """
         if chunk < 1:
             raise ConfigurationError(f"chunk must be at least 1, got {chunk}")
-        query, extracted, status = self._require_rows(statement, params)
+        if self.dialect.default_schema_name is None:
+            await self._know_default_schema(statement)
+        query, extracted, status, schema_map = self._require_rows(statement, params)
         if acquire is None:
             acquire = self._acquire_for(query, stream=True)
-        sql, bound = query.bind(params, extracted)
+        sql, bound = query.bind(params, extracted, schema_map)
         observer = self.observer
         start = perf_counter() if observer is not None else 0.0
         total = 0
@@ -348,9 +384,13 @@ class Engine:
         row, narrow the statement with `with_only_columns` instead.
         """
         self._reject_if_in_transaction("fetch_one")
-        query, extracted, status = self._require_rows(_one_row(statement), params)
+        if self.dialect.default_schema_name is None:
+            await self._know_default_schema(statement)
+        query, extracted, status, schema_map = self._require_rows(
+            _one_row(statement), params
+        )
         rows, hydrate = await self._run(
-            query, params, self._acquire_for(query), extracted, status
+            query, params, self._acquire_for(query), extracted, status, schema_map
         )
         hydrated = hydrate(rows)
         return hydrated[0] if hydrated else None
@@ -369,6 +409,8 @@ class Engine:
 
     async def _execute_scoped(self, statement: Any, parameters: Any, params: dict[str, Any]) -> Any:
         """`execute()` past the in-transaction guard, so `scalar()`/`scalars()` share it."""
+        if self.dialect.default_schema_name is None:
+            await self._know_default_schema(statement)
         resolved = self._query_for(statement, parameters or params)
         many = isinstance(parameters, (list, tuple))
         async with self._scope(commit=many or not resolved[0].is_select) as conn:
@@ -416,9 +458,16 @@ class Engine:
         table: sa.Table,
         rows: Sequence[dict[str, Any]],
         columns: Sequence[str] | None,
+        options: Any = None,
     ) -> int:
         if not rows:
             return 0
+        # COPY is not compiled, so the schema is translated here: `options` are the
+        # connection's, or the engine's for a one-shot, as for a statement.
+        if options is None:
+            options = self.sa_engine.sync_engine.get_execution_options()
+        schema_map = options.get("schema_translate_map") or {}
+        schema = schema_map.get(table.schema, table.schema)
         names = list(columns) if columns is not None else [c.key for c in table.columns]
         selected = [table.columns[name] for name in names]
         processors = [
@@ -437,7 +486,7 @@ class Engine:
         with self._around(label):
             try:
                 copied = await self.driver.copy_in(
-                    conn, table, [c.name for c in selected], records
+                    conn, table, schema, [c.name for c in selected], records
                 )
             except self.driver.errors as err:
                 raise self._wrap(err, conn, label, None)
@@ -716,16 +765,16 @@ class Engine:
     # --- shared plumbing ----------------------------------------------------
 
     def _require_rows(
-        self, statement: Any, params: Any = None
-    ) -> tuple[CoreQuery[Any], Any, CacheStats | None]:
-        query, extracted, status = self._query_for(statement, params)
+        self, statement: Any, params: Any = None, options: Any = None
+    ) -> tuple[CoreQuery[Any], Any, CacheStats | None, Any]:
+        query, extracted, status, schema_map = self._query_for(statement, params, options)
         if not query.returns_rows:
             raise StatementError(
                 "this statement produces no rows; hydrating it would return [] and "
                 "look like 'nothing matched'. Use execute() for it, or add "
                 "returning(...)."
             )
-        return query, extracted, status
+        return query, extracted, status, schema_map
 
     async def _run(
         self,
@@ -734,12 +783,13 @@ class Engine:
         acquire: Any,
         extracted: Any = None,
         status: CacheStats | None = None,
+        schema_map: Any = None,
     ) -> Any:
         """Execute and return `(rows, hydrator)`. The hydrator is checked against the
         driver's description whenever there is one: postgres `Numeric` needs the DBAPI
         type codes, and a migration can change them.
         """
-        sql, bound = query.bind(params, extracted)
+        sql, bound = query.bind(params, extracted, schema_map)
         observer = self.observer
         async with acquire() as conn:
             # Timed from here: the observer's contract is the driver round trip.
@@ -779,7 +829,8 @@ class Engine:
                 raise self._wrap(err, conn, sql, bound)
 
     def _chunks(self, query: CoreQuery[Any], params: dict[str, Any], extracted: Any,
-                default_chunk: int, acquire: Any, status: CacheStats | None = None) -> Any:
+                default_chunk: int, acquire: Any, status: CacheStats | None = None,
+                schema_map: Any = None) -> Any:
         """A factory of async chunk iterators for `Connection.stream()`, sized by what
         SQLAlchemy asks for (`partitions(50)`) or the caller's `chunk=`.
         """
@@ -789,7 +840,7 @@ class Engine:
             wanted = size if size is not None else default_chunk
             if wanted < 1:
                 raise ConfigurationError(f"chunk must be at least 1, got {wanted}")
-            sql, bound = query.bind(params, extracted)
+            sql, bound = query.bind(params, extracted, schema_map)
             observer = self.observer
             start = perf_counter() if observer is not None else 0.0
             total = 0

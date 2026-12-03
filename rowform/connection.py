@@ -96,6 +96,12 @@ class Connection:
             _ACTIVE.reset(self._token)
             self._token = None
 
+    def _options(self) -> Any:
+        """The connection's execution options, read per statement: the caller of a
+        bound scope can change them on its own handle at any time.
+        """
+        return self.sa_connection.sync_connection.get_execution_options()  # pyright: ignore[reportOptionalMemberAccess]
+
     async def _autobegin(self) -> None:
         conn = self.sa_connection
         if self._owns and not conn.in_transaction():
@@ -179,19 +185,26 @@ class Connection:
                 "each set is its own, so there is nothing for them to merge into. "
                 f"Put {', '.join(sorted(params))} in every dict instead."
             )
-        query, extracted, status = (
+        query, extracted, status, schema_map = (
             resolved
             if resolved is not None
             else engine._query_for(
-                statement, parameters if many else {**(parameters or {}), **params}
+                statement,
+                parameters if many else {**(parameters or {}), **params},
+                self._options(),
             )
         )
         if many:
-            return _result.no_rows(await self._execute_many(query, extracted, parameters, status))
+            return _result.no_rows(await self._execute_many(query, extracted, parameters, status, schema_map)
+            )
         bound = {**(parameters or {}), **params}
         if not query.returns_rows:
-            return _result.no_rows(await self._execute(query, bound, extracted, status))
-        rows, hydrate = await engine._run(query, bound, self._pinned, extracted, status)
+            return _result.no_rows(
+                await self._execute(query, bound, extracted, status, schema_map)
+            )
+        rows, hydrate = await engine._run(
+            query, bound, self._pinned, extracted, status, schema_map
+        )
         plan = query.entities
         assert plan is not None  # returns_rows guarantees it
         return _result.result_for(plan, query.result_metadata, hydrate(rows))
@@ -213,10 +226,14 @@ class Connection:
         engine = self._engine
         await self._autobegin()
         bound = {**(parameters or {}), **params}
-        query, extracted, status = engine._require_rows(statement, bound)
+        query, extracted, status, schema_map = engine._require_rows(
+            statement, bound, self._options()
+        )
         plan = query.entities
         assert plan is not None  # _require_rows guarantees it
-        chunks = engine._chunks(query, bound, extracted, chunk, self._pinned, status)
+        chunks = engine._chunks(
+            query, bound, extracted, chunk, self._pinned, status, schema_map
+        )
         return AsyncResult(_result.chunked_result(plan, query.result_metadata, chunks))
 
     async def stream_scalars(
@@ -270,8 +287,12 @@ class Connection:
         """
         engine = self._engine
         await self._autobegin()
-        query, extracted, status = engine._require_rows(statement, params)
-        rows, hydrate = await engine._run(query, params, self._pinned, extracted, status)
+        query, extracted, status, schema_map = engine._require_rows(
+            statement, params, self._options()
+        )
+        rows, hydrate = await engine._run(
+            query, params, self._pinned, extracted, status, schema_map
+        )
         return hydrate(rows)
 
     @overload
@@ -353,11 +374,18 @@ class Connection:
     async def execute_many(self, statement: Any, params: Sequence[dict[str, Any]]) -> Any:
         """One compiled statement, many parameter sets, one round trip; the driver's own report."""
         await self._autobegin()
-        query, extracted, status = self._engine._query_for(statement, params)
-        return await self._execute_many(query, extracted, params, status)
+        query, extracted, status, schema_map = self._engine._query_for(
+            statement, params, self._options()
+        )
+        return await self._execute_many(query, extracted, params, status, schema_map)
 
     async def _execute_many(
-        self, query: Any, extracted: Any, params: Sequence[dict[str, Any]], status: Any = None
+        self,
+        query: Any,
+        extracted: Any,
+        params: Sequence[dict[str, Any]],
+        status: Any = None,
+        schema_map: Any = None,
     ) -> Any:
         """`execute_many` with the query already resolved; both entrances pass through here."""
         if not params:
@@ -374,7 +402,7 @@ class Connection:
                 "each set with its own execute(), under one transaction if they "
                 "must stay atomic."
             )
-        shaped = [query.bind(each, extracted) for each in params]
+        shaped = [query.bind(each, extracted, schema_map) for each in params]
         sql = shaped[0][0]
         observer = engine.observer
         start = perf_counter() if observer is not None else 0.0
@@ -398,7 +426,9 @@ class Connection:
     ) -> int:
         """Bulk-load through the server's COPY path, on this connection."""
         await self._autobegin()
-        return await self._engine._copy_in(self._native, table, rows, columns)
+        return await self._engine._copy_in(
+            self._native, table, rows, columns, self._options()
+        )
 
     def pipeline(self) -> AbstractAsyncContextManager[Any]:
         """psycopg's pipeline mode: statements go out without waiting for each result.
@@ -421,10 +451,15 @@ class Connection:
     # --- plumbing ------------------------------------------------------------
 
     async def _execute(
-        self, query: Any, params: dict[str, Any], extracted: Any, status: Any = None
+        self,
+        query: Any,
+        params: dict[str, Any],
+        extracted: Any,
+        status: Any = None,
+        schema_map: Any = None,
     ) -> Any:
         engine = self._engine
-        sql, bound = query.bind(params, extracted)
+        sql, bound = query.bind(params, extracted, schema_map)
         observer = engine.observer
         start = perf_counter() if observer is not None else 0.0
         with engine._around(sql):
