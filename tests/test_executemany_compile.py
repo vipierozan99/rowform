@@ -95,9 +95,8 @@ class TestTheSqlIsCores:
 
 
 class TestAListOfOneSet:
-    async def test_is_compiled_as_the_executemany_it_runs_as(self, db):
-        """Core runs a list of one as a single execute. rowform hands every list
-        to the driver's executemany, so it compiles for that."""
+    async def test_runs(self, db):
+        """A single execute, as in Core; the generated key it returns is read past."""
         await db.execute(sa.insert(COMPUTED), [ONE])
         assert await db.fetch_all(sa.select(COMPUTED.c.name)) == ["a"]
 

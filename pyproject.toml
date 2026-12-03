@@ -51,6 +51,11 @@ classifiers = [
 # `construct_params(_check=False)` (`verify_cache`, pinned by `tests/test_cache_verification.py`),
 # `preparer._render_schema_translates` (`schema_translate_map`, pinned by
 # `tests/test_schema_translate.py`),
+# `compiled._insertmanyvalues` and `dialect._deliver_insertmanyvalues_batches`, with
+# the execution-context attributes it reads (`compiled_parameters`,
+# `execution_options`, `fetchall_for_returning`, `_insertmanyvalues_rows`) and
+# `cursor.description` (executemany with RETURNING, pinned by
+# `tests/test_executemany_returning.py`),
 # `dialect.compiler_linting` with `compiler.WARN_LINTING` (from-linting, pinned by
 # `tests/test_engines.py::TestStatementMatrix::test_a_cartesian_product_warns_as_core_does`),
 # `compiled.insert_prefetch`/`update_prefetch`, `_within_exec_param_key_getter` and

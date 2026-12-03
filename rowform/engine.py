@@ -413,8 +413,10 @@ class Engine:
         """`execute()` past the in-transaction guard, so `scalar()`/`scalars()` share it."""
         if self.dialect.default_schema_name is None:
             await self._meet_the_server()
-        resolved = self._query_for(statement, parameters or params)
         many = isinstance(parameters, (list, tuple))
+        if many and len(parameters) == 1 and not params:
+            parameters, many = parameters[0], False  # as `_execute_any` reads it
+        resolved = self._query_for(statement, parameters or params)
         async with self._scope(commit=many or not resolved[0].is_select) as conn:
             return await conn._execute_any(statement, parameters, params, resolved)
 
@@ -805,6 +807,56 @@ class Engine:
         self._observe(observer, sql, start, len(rows), status)
         return rows, hydrate
 
+    async def _run_many(
+        self,
+        query: CoreQuery[Any],
+        sets: Sequence[dict[str, Any]],
+        acquire: Any,
+        extracted: Any,
+        status: CacheStats | None,
+        schema_map: Any,
+    ) -> Any:
+        """`_run` for many parameter sets, by Core's "insertmanyvalues": the INSERT
+        is rewritten into multi-row statements, a page of sets each, and their
+        RETURNING rows collected. The rewriting and the sorting of rows into
+        parameter order are SQLAlchemy's own (`_deliver_insertmanyvalues_batches`,
+        private), so the SQL and the rows are Core's.
+        """
+        compiled = query._compiled
+        imv = compiled._insertmanyvalues
+        if imv is None:
+            raise StatementError(
+                f"{self.dialect.name}+{self.dialect.driver} cannot return rows from "
+                f"an executemany of this statement, as in Core: RETURNING over many "
+                f"parameter sets is for a plain INSERT only. Run each one with its "
+                f"own execute(), or leave the RETURNING out: {query.sql}"
+            )
+        sql, bound, values = query.bind_many(sets, extracted, schema_map)
+        context = _ManyContext(compiled, values, schema_map)
+        batches = self.dialect._deliver_insertmanyvalues_batches(
+            None, context, sql, bound, None, context
+        )
+        observer = self.observer
+        codes: list[Any] = []
+        async with acquire() as conn:
+            # Resuming the generator is what sorts the batch just fetched.
+            for batch in batches:
+                start = perf_counter() if observer is not None else 0.0
+                context.fetched, description = await self._fetch(
+                    conn, batch.replaced_statement, batch.replaced_parameters, True
+                )
+                codes = self.driver.type_codes(description)
+                context.description = [(None, code) for code in codes]
+                self._observe(
+                    observer, batch.replaced_statement, start, len(context.fetched), status
+                )
+        rows = context._insertmanyvalues_rows
+        # Columns SQLAlchemy added to RETURNING to sort by; the caller asked for none.
+        extra = imv.num_sentinel_columns if imv.sentinel_columns is not None else 0
+        if extra:
+            rows, codes = [row[:-extra] for row in rows], codes[:-extra]
+        return rows, query.hydrator(self.dialect, codes, list)
+
     async def _fetch(self, conn: Any, sql: str, bound: Any, describe: bool) -> Any:
         """`driver.fetch`, inside `around`. A statement the schema changed under, with
         no transaction open, is prepared again and run once more, as asyncpg does for
@@ -894,6 +946,23 @@ class Engine:
         """
         if observer is not None:
             observer(sql, perf_counter() - start, rows, status)
+
+
+class _ManyContext:
+    """What `dialect._deliver_insertmanyvalues_batches` reads from Core's execution
+    context and from its cursor; one object stands in for both.
+    """
+
+    def __init__(self, compiled: Any, values: list[dict[str, Any]], schema_map: Any):
+        self.compiled = compiled
+        self.compiled_parameters = values
+        self.execution_options = {"schema_translate_map": schema_map or {}}
+        self.description: list[Any] = []
+        self.fetched: Any = ()
+        self._insertmanyvalues_rows: list[Any] = []
+
+    def fetchall_for_returning(self, cursor: Any) -> Any:
+        return self.fetched
 
 
 def _frames_to_caller() -> int:
