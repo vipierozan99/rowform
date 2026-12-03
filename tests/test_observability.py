@@ -14,11 +14,15 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import warnings
 from contextlib import aclosing, contextmanager
 
 import pytest
 import sqlalchemy as sa
 from conftest import Author, seed, sqlite_db
+from sqlalchemy.engine.interfaces import CacheStats
+
+import rowform as rf
 
 
 class TestObserver:
@@ -29,7 +33,7 @@ class TestObserver:
         rows = await engine.fetch_all(sa.select(Author).order_by(Author.id))
 
         assert len(seen) == 1
-        sql, seconds, count = seen[0]
+        sql, seconds, count, _cache = seen[0]
         assert "t_authors" in sql
         assert 0 <= seconds < 10
         assert count == len(rows)
@@ -96,7 +100,7 @@ class TestObserver:
                 break
 
         assert len(seen) == 1
-        sql, duration, delivered = seen[0]
+        sql, duration, delivered, _cache = seen[0]
         assert "SELECT" in sql.upper()
         assert duration >= 0
         # What was delivered, not what the statement would have produced.
@@ -143,7 +147,7 @@ class TestObserver:
         log = logging.getLogger("myapp.sql")
         threshold = 0.0  # every statement, so the assertion is not timing-dependent
 
-        def warn_if_slow(sql: str, seconds: float, rows: int | None) -> None:
+        def warn_if_slow(sql: str, seconds: float, rows: int | None, cache: object) -> None:
             if seconds >= threshold:
                 log.warning("slow query %.6fs rows=%s: %s", seconds, rows, sql)
 
@@ -256,3 +260,90 @@ class TestLogging:
         with caplog.at_level(logging.INFO, logger="rowform"):
             await engine.fetch_all(sa.select(Author))
         assert [r for r in caplog.records if r.name == "rowform"] == []
+
+
+def by_id(n: int) -> sa.Select:
+    return sa.select(Author).where(Author.id == n)
+
+
+def uncacheable() -> sa.Select:
+    """A statement SQLAlchemy gives no cache key: `inherit_cache = False`, as a
+    hand-written construct or a type without `cache_ok` ends up."""
+
+    class Uncacheable(sa.sql.expression.Select):
+        inherit_cache = False
+
+    stmt = sa.select(Author).where(Author.id > 0)
+    stmt.__class__ = Uncacheable
+    assert stmt._generate_cache_key() is None, "precondition: not cacheable"
+    return stmt
+
+
+@pytest.fixture
+def statuses(engine):
+    """What the statement cache did, per statement, as the observer is told."""
+    seen: list[object] = []
+    engine.observer = lambda sql, seconds, rows, cache: seen.append(cache)
+    return seen
+
+
+class TestTheObserverIsToldWhatTheCacheDid:
+    """In SQLAlchemy's own words (`CacheStats`, what `context.cache_hit` holds), so a
+    span attribute means the same on a Core statement and a rowform one."""
+
+    async def test_a_repeated_statement_misses_once(self, engine, statuses):
+        for n in (1, 2, 3):
+            await engine.fetch_all(by_id(n))
+        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT, CacheStats.CACHE_HIT]
+
+    async def test_a_write(self, engine, statuses):
+        for n in (8101, 8102):
+            await engine.execute(sa.insert(Author.__table__).values(id=n, name="a", active=True))
+        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
+
+    async def test_an_executemany(self, engine, statuses):
+        sets = [{"id": 8201, "name": "a", "active": True}, {"id": 8202, "name": "b", "active": True}]
+        await engine.execute(sa.insert(Author.__table__), sets)
+        assert statuses == [CacheStats.CACHE_HIT], "seeding compiled this insert"
+
+    async def test_a_stream(self, engine, statuses):
+        for _ in range(2):
+            assert [a async for a in engine.fetch_iter(sa.select(Author))]
+        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
+
+    async def test_inside_a_scope(self, engine, statuses):
+        async with engine.begin() as conn:
+            await conn.fetch_all(by_id(1))
+            await conn.fetch_one(by_id(2))
+            await conn.execute(by_id(3))
+        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
+
+    async def test_a_hoisted_query_was_never_looked_up(self, engine, statuses):
+        await engine.fetch_all(engine.prepare(sa.select(Author)))
+        assert statuses == [None]
+
+
+class TestAStatementWithNoCacheKey:
+    """It is compiled, and its hydrator built, on every call. SQLAlchemy stays silent
+    about it once `inherit_cache` or `cache_ok` is set to False, which is how a whole
+    application's views went uncached unnoticed."""
+
+    async def test_it_runs_warns_and_is_reported(self, engine, statuses):
+        with pytest.warns(rf.UncacheableStatementWarning, match="no cache key") as caught:
+            assert await engine.fetch_all(uncacheable())
+        assert statuses == [CacheStats.NO_CACHE_KEY]
+        assert caught[0].filename == __file__, "the warning must point at the caller"
+
+    async def test_the_warning_can_be_made_an_error(self, engine):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", rf.UncacheableStatementWarning)
+            with pytest.raises(rf.UncacheableStatementWarning):
+                await engine.fetch_all(uncacheable())
+
+    async def test_preparing_it_yourself_is_the_deliberate_form(self, engine, statuses):
+        """A statement meant to compile per call (a multi-row `VALUES`) says so by
+        being prepared at the call; nothing is looked up, so nothing warns."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", rf.UncacheableStatementWarning)
+            assert await engine.fetch_all(engine.prepare(uncacheable()))
+        assert statuses == [None]

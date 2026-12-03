@@ -41,7 +41,7 @@ instrumented attributes, so there is nothing to switch off: every round trip is 
 statement you wrote, and a test can assert how many ran.
 
 ```python
-db.observer = lambda sql, seconds, rows: seen.append(sql)
+db.observer = lambda sql, seconds, rows, cache: seen.append(sql)
 await load_dashboard(db)
 assert len(seen) == 2
 ```

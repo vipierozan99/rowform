@@ -179,7 +179,7 @@ class Connection:
                 "each set is its own, so there is nothing for them to merge into. "
                 f"Put {', '.join(sorted(params))} in every dict instead."
             )
-        query, extracted = (
+        query, extracted, status = (
             resolved
             if resolved is not None
             else engine._query_for(
@@ -187,11 +187,11 @@ class Connection:
             )
         )
         if many:
-            return _result.no_rows(await self._execute_many(query, extracted, parameters))
+            return _result.no_rows(await self._execute_many(query, extracted, parameters, status))
         bound = {**(parameters or {}), **params}
         if not query.returns_rows:
-            return _result.no_rows(await self._execute(query, bound, extracted))
-        rows, hydrate = await engine._run(query, bound, self._pinned, extracted)
+            return _result.no_rows(await self._execute(query, bound, extracted, status))
+        rows, hydrate = await engine._run(query, bound, self._pinned, extracted, status)
         plan = query.entities
         assert plan is not None  # returns_rows guarantees it
         return _result.result_for(plan, query.result_metadata, hydrate(rows))
@@ -213,10 +213,10 @@ class Connection:
         engine = self._engine
         await self._autobegin()
         bound = {**(parameters or {}), **params}
-        query, extracted = engine._require_rows(statement, bound)
+        query, extracted, status = engine._require_rows(statement, bound)
         plan = query.entities
         assert plan is not None  # _require_rows guarantees it
-        chunks = engine._chunks(query, bound, extracted, chunk, self._pinned)
+        chunks = engine._chunks(query, bound, extracted, chunk, self._pinned, status)
         return AsyncResult(_result.chunked_result(plan, query.result_metadata, chunks))
 
     async def stream_scalars(
@@ -270,8 +270,8 @@ class Connection:
         """
         engine = self._engine
         await self._autobegin()
-        query, extracted = engine._require_rows(statement, params)
-        rows, hydrate = await engine._run(query, params, self._pinned, extracted)
+        query, extracted, status = engine._require_rows(statement, params)
+        rows, hydrate = await engine._run(query, params, self._pinned, extracted, status)
         return hydrate(rows)
 
     @overload
@@ -353,10 +353,12 @@ class Connection:
     async def execute_many(self, statement: Any, params: Sequence[dict[str, Any]]) -> Any:
         """One compiled statement, many parameter sets, one round trip; the driver's own report."""
         await self._autobegin()
-        query, extracted = self._engine._query_for(statement, params)
-        return await self._execute_many(query, extracted, params)
+        query, extracted, status = self._engine._query_for(statement, params)
+        return await self._execute_many(query, extracted, params, status)
 
-    async def _execute_many(self, query: Any, extracted: Any, params: Sequence[dict[str, Any]]) -> Any:
+    async def _execute_many(
+        self, query: Any, extracted: Any, params: Sequence[dict[str, Any]], status: Any = None
+    ) -> Any:
         """`execute_many` with the query already resolved; both entrances pass through here."""
         if not params:
             return None
@@ -382,7 +384,7 @@ class Connection:
                 report = await engine.driver.execute_many(self._native, sql, bound_sets)
             except engine.driver.errors as err:
                 raise engine._wrap(err, self._native, sql, bound_sets, multi=True)
-        engine._observe(observer, sql, start, None)
+        engine._observe(observer, sql, start, None, status)
         return report
 
     # --- extensions ----------------------------------------------------------
@@ -418,7 +420,9 @@ class Connection:
 
     # --- plumbing ------------------------------------------------------------
 
-    async def _execute(self, query: Any, params: dict[str, Any], extracted: Any) -> Any:
+    async def _execute(
+        self, query: Any, params: dict[str, Any], extracted: Any, status: Any = None
+    ) -> Any:
         engine = self._engine
         sql, bound = query.bind(params, extracted)
         observer = engine.observer
@@ -428,7 +432,7 @@ class Connection:
                 report = await engine.driver.execute(self._native, sql, bound)
             except engine.driver.errors as err:
                 raise engine._wrap(err, self._native, sql, bound)
-        engine._observe(observer, sql, start, None)
+        engine._observe(observer, sql, start, None, status)
         return report
 
     def _pinned(self) -> AbstractAsyncContextManager[Any]:

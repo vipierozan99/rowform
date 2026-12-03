@@ -36,5 +36,13 @@ class PlanError(RowformError, ValueError):
     """rowform cannot say what this statement's rows mean, or the driver's column count disagrees."""
 
 
+class UncacheableStatementWarning(UserWarning):
+    """SQLAlchemy gave this statement no cache key, so it is compiled, and its
+    hydrator built, on every call. A warning and not an error because some
+    statements are meant to be (a multi-row `VALUES`): `engine.prepare()` one at
+    the call to say so, or turn the rest into errors with a warnings filter.
+    """
+
+
 class EngineStateError(RowformError, RuntimeError):
     """`db.fetch_all()` inside `db.connect()`/`begin()`, where it would miss the scope's state."""
