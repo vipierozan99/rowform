@@ -38,13 +38,18 @@ class CoreQuery(Generic[R]):
         "_plan",
         "_positional",
         "_prefetch",
+        "_translates",
         "dialect",
         "is_select",
         "sql",
     )
 
     def __init__(
-        self, statement: Any, dialect: Any, column_keys: tuple[str, ...] | None = None
+        self,
+        statement: Any,
+        dialect: Any,
+        column_keys: tuple[str, ...] | None = None,
+        schema_map: Any = None,
     ):
         #: Kept so an engine can refuse a `CoreQuery` compiled for another driver.
         self.dialect = dialect
@@ -59,13 +64,16 @@ class CoreQuery(Generic[R]):
         # cartesian product warns once per compiled shape.
         linting = dialect.compiler_linting | compiler.WARN_LINTING
         keys = list(column_keys) if column_keys is not None else None
-        compiled = self._compiled = (
-            statement.compile(
-                dialect=dialect, cache_key=cache_key, column_keys=keys, linting=linting
-            )
-            if cache_key is not None
-            else statement.compile(dialect=dialect, column_keys=keys, linting=linting)
-        )
+        #: Compiled under a `schema_translate_map`: the SQL holds a placeholder per
+        #: schema, filled in for each execution (`Translated`). Which map it was
+        #: does not matter, only whether it names the default schema, as in Core.
+        self._translates = bool(schema_map)
+        options = {"column_keys": keys, "linting": linting}
+        if schema_map:
+            options["schema_translate_map"] = schema_map
+        if cache_key is not None:
+            options["cache_key"] = cache_key
+        compiled = self._compiled = statement.compile(dialect=dialect, **options)
         # For an expanding statement this holds a POSTCOMPILE placeholder; `bind()`
         # returns the executable string.
         self.sql: str = compiled.string
@@ -179,6 +187,30 @@ class CoreQuery(Generic[R]):
 
     def __repr__(self) -> str:
         return f"<CoreQuery {self.sql!r} {self._plan!r}>"
+
+
+class Translated:
+    """A `CoreQuery` compiled under a `schema_translate_map`, for one execution: the
+    cached query is shared by every map, so the map travels beside it, and `bind()`
+    fills the schema placeholders in as Core's execution does
+    (`_render_schema_translates`, SQLAlchemy-private).
+    """
+
+    __slots__ = ("_query", "_schema_map")
+
+    def __init__(self, query: CoreQuery[Any], schema_map: Any):
+        self._query = query
+        self._schema_map = schema_map
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._query, name)
+
+    def bind(
+        self, params: dict[str, Any] | None = None, extracted: Any = None
+    ) -> tuple[str, Any]:
+        sql, bound = self._query.bind(params, extracted)
+        render = self._query._compiled.preparer._render_schema_translates
+        return render(sql, self._schema_map), bound
 
 
 def _prefetch_defaults(compiled: Any) -> tuple[Any, ...]:

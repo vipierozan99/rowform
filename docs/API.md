@@ -251,6 +251,19 @@ with `bind=` and a connection from another driver are both `ConfigurationError`.
 `execution_options` reach `AsyncConnection.execution_options()` —
 `isolation_level="SERIALIZABLE"`, `postgresql_readonly=True`.
 
+#### `schema_translate_map`
+
+Honoured as Core honours it, from the execution options in force: the wrapped
+engine's (`create_async_engine(url, execution_options={...})`), a scope's
+(`engine.begin(schema_translate_map={...})`, or the connection or session passed
+to `bind=`), or the statement's own. A statement is compiled once for all maps
+and the schema filled in per execution, so a tenant per request is not a compile
+per request.
+
+A `CoreQuery` from `engine.prepare()` is translated if that engine's own options
+carry a map. One prepared without a map and run in a scope that has one is a
+`ConfigurationError`: its SQL already names the schema.
+
 Inside either scope, `engine.fetch_*`, `engine.execute*` and `engine.copy_in`
 raise `EngineStateError`: they would take a different pooled connection. The
 guard is a `ContextVar`, so a task started with `asyncio.create_task` inside the

@@ -96,6 +96,12 @@ class Connection:
             _ACTIVE.reset(self._token)
             self._token = None
 
+    def _options(self) -> Any:
+        """The connection's execution options, read per statement: the caller of a
+        bound scope can change them on its own handle at any time.
+        """
+        return self.sa_connection.sync_connection.get_execution_options()  # pyright: ignore[reportOptionalMemberAccess]
+
     async def _autobegin(self) -> None:
         conn = self.sa_connection
         if self._owns and not conn.in_transaction():
@@ -183,7 +189,9 @@ class Connection:
             resolved
             if resolved is not None
             else engine._query_for(
-                statement, parameters if many else {**(parameters or {}), **params}
+                statement,
+                parameters if many else {**(parameters or {}), **params},
+                self._options(),
             )
         )
         if many:
@@ -213,7 +221,9 @@ class Connection:
         engine = self._engine
         await self._autobegin()
         bound = {**(parameters or {}), **params}
-        query, extracted, status = engine._require_rows(statement, bound)
+        query, extracted, status = engine._require_rows(
+            statement, bound, self._options()
+        )
         plan = query.entities
         assert plan is not None  # _require_rows guarantees it
         chunks = engine._chunks(query, bound, extracted, chunk, self._pinned, status)
@@ -270,7 +280,9 @@ class Connection:
         """
         engine = self._engine
         await self._autobegin()
-        query, extracted, status = engine._require_rows(statement, params)
+        query, extracted, status = engine._require_rows(
+            statement, params, self._options()
+        )
         rows, hydrate = await engine._run(query, params, self._pinned, extracted, status)
         return hydrate(rows)
 
@@ -353,7 +365,9 @@ class Connection:
     async def execute_many(self, statement: Any, params: Sequence[dict[str, Any]]) -> Any:
         """One compiled statement, many parameter sets, one round trip; the driver's own report."""
         await self._autobegin()
-        query, extracted, status = self._engine._query_for(statement, params)
+        query, extracted, status = self._engine._query_for(
+            statement, params, self._options()
+        )
         return await self._execute_many(query, extracted, params, status)
 
     async def _execute_many(

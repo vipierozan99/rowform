@@ -49,6 +49,8 @@ classifiers = [
 # (class-body columns, pinned by `tests/test_model.py::TestClassBodyReferences`),
 # `compiled._result_columns` (Result keys, pinned by `tests/test_result.py::TestKeysMatchCore`),
 # `construct_params(_check=False)` (`verify_cache`, pinned by `tests/test_cache_verification.py`),
+# `preparer._render_schema_translates` (`schema_translate_map`, pinned by
+# `tests/test_schema_translate.py`),
 # `dialect.compiler_linting` with `compiler.WARN_LINTING` (from-linting, pinned by
 # `tests/test_engines.py::TestStatementMatrix::test_a_cartesian_product_warns_as_core_does`),
 # `compiled.insert_prefetch`/`update_prefetch`, `_within_exec_param_key_getter` and
