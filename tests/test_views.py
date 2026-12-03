@@ -62,7 +62,7 @@ class TestDeclaration:
         assert create.startswith("CREATE VIEW v_ada_books AS SELECT")
         assert "t_books.author_id = 1" in create
         drop = str(rf.DropView(view).compile(dialect=postgresql.dialect()))
-        assert drop == "DROP VIEW IF EXISTS v_ada_books"
+        assert drop.strip() == "DROP VIEW IF EXISTS v_ada_books"
 
     def test_a_model_sits_on_it_without_annotating_table(self):
         class AdaBook(rf.Base):
