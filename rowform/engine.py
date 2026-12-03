@@ -93,17 +93,17 @@ class Engine:
     # --- statements ---------------------------------------------------------
 
     @overload
-    def prepare(self, statement: Select[tuple[R]]) -> CoreQuery[R]: ...
+    def prepare(self, statement: Select[R]) -> CoreQuery[R]: ...
 
     @overload
-    def prepare(self, statement: Select[tuple[R, R2]]) -> CoreQuery[tuple[R, R2]]: ...
+    def prepare(self, statement: Select[R, R2]) -> CoreQuery[tuple[R, R2]]: ...
 
     @overload
-    def prepare(self, statement: Select[tuple[R, R2, R3]]) -> CoreQuery[tuple[R, R2, R3]]: ...
+    def prepare(self, statement: Select[R, R2, R3]) -> CoreQuery[tuple[R, R2, R3]]: ...
 
     @overload
     def prepare(
-        self, statement: Select[tuple[R, R2, R3, R4]]
+        self, statement: Select[R, R2, R3, R4]
     ) -> CoreQuery[tuple[R, R2, R3, R4]]: ...
 
     @overload
@@ -118,10 +118,10 @@ class Engine:
         return CoreQuery(statement, self.dialect)
 
     def _query_for(self, statement: Any) -> tuple[CoreQuery[Any], Any]:
-        """The compiled query, plus this statement's own literal values.
+        """The compiled query, plus this statement's own cache key.
 
         The structural cache key ignores literals, so the cached compiled object holds
-        the *first* statement's; the caller's travel separately as `CacheKey.bindparams`
+        the *first* statement's; the caller's travel separately on its `CacheKey`
         (private, like `_generate_cache_key`). `.key` because `CacheKey` is unhashable.
         Bounded LRU so statements built per request do not accumulate forever.
         """
@@ -148,7 +148,7 @@ class Engine:
                 queries.popitem(last=False)
         else:
             queries.move_to_end(cache_key.key)
-        return query, cache_key.bindparams
+        return query, cache_key
 
     @property
     def cached_statements(self) -> int:
@@ -161,21 +161,21 @@ class Engine:
     async def fetch_all(self, statement: CoreQuery[R], **params: Any) -> list[R]: ...
 
     @overload
-    async def fetch_all(self, statement: Select[tuple[R]], **params: Any) -> list[R]: ...
+    async def fetch_all(self, statement: Select[R], **params: Any) -> list[R]: ...
 
     @overload
     async def fetch_all(
-        self, statement: Select[tuple[R, R2]], **params: Any
+        self, statement: Select[R, R2], **params: Any
     ) -> list[tuple[R, R2]]: ...
 
     @overload
     async def fetch_all(
-        self, statement: Select[tuple[R, R2, R3]], **params: Any
+        self, statement: Select[R, R2, R3], **params: Any
     ) -> list[tuple[R, R2, R3]]: ...
 
     @overload
     async def fetch_all(
-        self, statement: Select[tuple[R, R2, R3, R4]], **params: Any
+        self, statement: Select[R, R2, R3, R4], **params: Any
     ) -> list[tuple[R, R2, R3, R4]]: ...
 
     @overload
@@ -206,22 +206,22 @@ class Engine:
 
     @overload
     def fetch_iter(
-        self, statement: Select[tuple[R]], *, chunk: int = ..., **params: Any
+        self, statement: Select[R], *, chunk: int = ..., **params: Any
     ) -> AsyncIterator[R]: ...
 
     @overload
     def fetch_iter(
-        self, statement: Select[tuple[R, R2]], *, chunk: int = ..., **params: Any
+        self, statement: Select[R, R2], *, chunk: int = ..., **params: Any
     ) -> AsyncIterator[tuple[R, R2]]: ...
 
     @overload
     def fetch_iter(
-        self, statement: Select[tuple[R, R2, R3]], *, chunk: int = ..., **params: Any
+        self, statement: Select[R, R2, R3], *, chunk: int = ..., **params: Any
     ) -> AsyncIterator[tuple[R, R2, R3]]: ...
 
     @overload
     def fetch_iter(
-        self, statement: Select[tuple[R, R2, R3, R4]], *, chunk: int = ..., **params: Any
+        self, statement: Select[R, R2, R3, R4], *, chunk: int = ..., **params: Any
     ) -> AsyncIterator[tuple[R, R2, R3, R4]]: ...
 
     @overload
@@ -278,21 +278,21 @@ class Engine:
     async def fetch_one(self, statement: CoreQuery[R], **params: Any) -> R | None: ...
 
     @overload
-    async def fetch_one(self, statement: Select[tuple[R]], **params: Any) -> R | None: ...
+    async def fetch_one(self, statement: Select[R], **params: Any) -> R | None: ...
 
     @overload
     async def fetch_one(
-        self, statement: Select[tuple[R, R2]], **params: Any
+        self, statement: Select[R, R2], **params: Any
     ) -> tuple[R, R2] | None: ...
 
     @overload
     async def fetch_one(
-        self, statement: Select[tuple[R, R2, R3]], **params: Any
+        self, statement: Select[R, R2, R3], **params: Any
     ) -> tuple[R, R2, R3] | None: ...
 
     @overload
     async def fetch_one(
-        self, statement: Select[tuple[R, R2, R3, R4]], **params: Any
+        self, statement: Select[R, R2, R3, R4], **params: Any
     ) -> tuple[R, R2, R3, R4] | None: ...
 
     @overload

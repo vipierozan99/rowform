@@ -29,23 +29,29 @@ classifiers = [
 # SQLAlchemy is a hard, unconditional dependency: it compiles every statement and
 # owns the schema. There is no standalone mode.
 #
-# The floor is 2.0.18, not 2.0: `AsyncpgEngine` reads `dialect._native_inet_types`
-# and calls `_disable_asyncpg_inet_codecs`, and neither exists before then — the
-# whole suite errors on 2.0.17 and passes on 2.0.18. CI resolves to this floor on
+# The `asyncio` extra because rowform is async only and SQLAlchemy 2.1 stopped
+# installing greenlet without it.
+#
+# 2.1 and not 2.0 because 2.1 retyped `Select`: `Select[tuple[Author]]` became
+# `Select[Author]`, and the overloads that give `fetch_all` its row type can be
+# written for one form only. The floor is 2.1.9 because that is where the last
+# of three cache-key collisions was fixed: before it two different statements
+# could share a key, and so run one another's SQL
+# (`tests/test_statement_cache.py` pins all three). CI resolves to this floor on
 # every PR so the number stays a fact.
 #
 # The ceiling is because this library reads SQLAlchemy's *private* surface, and
 # does so deliberately: `_generate_cache_key`, `CacheKey.bindparams`,
-# `compiled._bind_processors`, `escaped_bind_names`,
+# `CacheKey.params`, `compiled._bind_processors`, `escaped_bind_names`,
 # `_process_parameters_for_postcompile`, `positiontup`, `_limit_clause`,
 # `_returning`, `SimpleResultMetaData`, `IteratorResult._source_supports_scalars`,
-# `util.await_only`, and the asyncpg adapter's `_started`/`_start_transaction`
+# `util.await_only`, and the asyncpg adapter's `_transaction`/`_start_transaction`
 # and `_asyncpg_error_translate` (pinned by `tests/test_driver_errors.py`).
 # Those are the compiler and result internals — none of them carry a
-# compatibility promise across a minor release, and a caller resolving to 2.1
+# compatibility promise across a minor release, and a caller resolving to 2.2
 # would find out at runtime rather than at install. Raise it deliberately, with
 # the suite green, rather than by leaving it open.
-dependencies = ["sqlalchemy>=2.0.18,<2.1"]
+dependencies = ["sqlalchemy[asyncio]>=2.1.9,<2.2"]
 
 [project.urls]
 Homepage = "https://github.com/vipierozan99/rowform"
@@ -119,7 +125,7 @@ bench = [
     "rich>=13.0",
     # Matches the project floor, so a lowest-direct resolution installs one
     # SQLAlchemy rather than arguing about two.
-    "sqlalchemy>=2.0.18",
+    "sqlalchemy>=2.1.9",
     # async-typer 0.2.1 imports `typer.clear`, removed in typer 0.26 — cap until
     # async-typer publishes a release that drops it.
     "typer>=0.15,<0.26",

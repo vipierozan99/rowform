@@ -48,7 +48,7 @@ type error — then make it pass.
 
 - `import rowform as rf` everywhere: docs, tests, benchmarks, examples.
 - Private SQLAlchemy API is read deliberately and listed in `pyproject.toml`
-  next to the `<2.1` pin. A new coupling needs a test that pins it.
+  next to the `<2.2` pin. A new coupling needs a test that pins it.
 - Engine and transaction tests run on sqlite, asyncpg and psycopg from one
   parametrised fixture; `--pg-required` makes a missing server a failure.
 

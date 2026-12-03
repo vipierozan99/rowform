@@ -71,11 +71,11 @@ assert_type(Author.name == "ada", sa.ColumnElement[bool])
 assert_type(Author.id.in_([1, 2]), sa.BinaryExpression[bool])
 
 # --- statements carry their selected types ---------------------------------
-assert_type(sa.select(Author), sa.Select[tuple[Author]])
-assert_type(sa.select(Author.name), sa.Select[tuple[str]])
-assert_type(sa.select(Author, Book), sa.Select[tuple[Author, Book]])
-assert_type(sa.select(Author, Book.title), sa.Select[tuple[Author, str]])
-assert_type(sa.select(Author).where(Author.id > 1), sa.Select[tuple[Author]])
+assert_type(sa.select(Author), sa.Select[Author])
+assert_type(sa.select(Author.name), sa.Select[str])
+assert_type(sa.select(Author, Book), sa.Select[Author, Book])
+assert_type(sa.select(Author, Book.title), sa.Select[Author, str])
+assert_type(sa.select(Author).where(Author.id > 1), sa.Select[Author])
 
 # --- an alias types exactly as the model it aliases ------------------------
 # The whole reason `alias()` is declared `type[_M]`: an alias class of its own
@@ -85,15 +85,15 @@ manager = rf.alias(Author, "mgr")
 assert_type(manager.id, InstrumentedAttribute[int])
 assert_type(manager.born, InstrumentedAttribute["dt.date | None"])
 assert_type(manager.id > 100, sa.ColumnElement[bool])
-assert_type(sa.select(manager), sa.Select[tuple[Author]])
-assert_type(sa.select(Author, manager), sa.Select[tuple[Author, Author]])
+assert_type(sa.select(manager), sa.Select[Author])
+assert_type(sa.select(Author, manager), sa.Select[Author, Author])
 
 # A declared subquery or CTE is the model too — which is the whole point of
 # `of=` refusing anything but that model's exact columns.
 recent = rf.alias(Author, of=sa.select(Author).limit(10).subquery())
 
 assert_type(recent.name, InstrumentedAttribute[str])
-assert_type(sa.select(recent), sa.Select[tuple[Author]])
+assert_type(sa.select(recent), sa.Select[Author])
 
 
 # --- prepare() and fetch_all() preserve them -------------------------------
@@ -165,8 +165,8 @@ async def one_column() -> None:
     assert_type(await engine.fetch_one(sa.select(sa.func.count())), "int | None")
 
     wide = sa.select(Author.id, Author.name)
-    assert_type(wide, sa.Select[tuple[int, str]])
-    assert_type(wide.with_only_columns(Author.id), sa.Select[tuple[int]])
+    assert_type(wide, sa.Select[int, str])
+    assert_type(wide.with_only_columns(Author.id), sa.Select[int])
     assert_type(await engine.fetch_one(wide.with_only_columns(Author.id)), "int | None")
     assert_type(await engine.fetch_all(wide.with_only_columns(Author.name)), list[str])
 

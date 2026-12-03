@@ -26,6 +26,7 @@ class CoreQuery(Generic[R]):
     """One statement, compiled for one dialect."""
 
     __slots__ = (
+        "_collected",
         "_compiled",
         "_expanding",
         "_hydrate",
@@ -44,6 +45,9 @@ class CoreQuery(Generic[R]):
         # Compiled *with* the cache key, or `bind()` could not substitute another
         # statement's literals (`extracted_parameters`).
         cache_key = statement._generate_cache_key()
+        # What `.params()` set lives on the cache key, not in the statement's bind
+        # parameters, and a statement compiled with its key does not keep it.
+        self._collected = cache_key.params if cache_key is not None else None
         compiled = self._compiled = (
             statement.compile(dialect=dialect, cache_key=cache_key)
             if cache_key is not None
@@ -92,7 +96,7 @@ class CoreQuery(Generic[R]):
     ) -> tuple[str, Any]:
         """Keyword arguments -> `(sql, parameters)` in the driver's own shape.
 
-        `extracted` carries the *calling* statement's literals and is required for a
+        `extracted` is the *calling* statement's cache key and is required for a
         query that came out of the cache: statements differing only in literals share
         one compiled object, so without it `values(id=51)` would silently run with the
         first statement's `50`. Values go through SQLAlchemy's bind processors, an
@@ -101,8 +105,13 @@ class CoreQuery(Generic[R]):
         `positiontup`, never from the caller.
         """
         compiled = self._compiled
+        literals, collected = None, self._collected
+        if extracted is not None:
+            literals, collected = extracted.bindparams, extracted.params
+        if collected:
+            params = {**collected, **(params or {})}
         values = compiled.construct_params(
-            params or None, extracted_parameters=extracted, escape_names=False
+            params or None, extracted_parameters=literals, escape_names=False
         )
 
         if self._expanding:

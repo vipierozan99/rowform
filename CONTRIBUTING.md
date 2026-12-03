@@ -25,7 +25,7 @@ fail. Change both when you change a signature.
 ## SQLAlchemy's private surface
 
 rowform reads SQLAlchemy internals on purpose; the list lives in `pyproject.toml`
-next to the `<2.1` pin. Each coupling must be pinned by a test that fails when it
+next to the `<2.2` pin. Each coupling must be pinned by a test that fails when it
 moves, and a weekly canary runs the suite against SQLAlchemy `main`. Adding a
 coupling means adding it to that list and that test.
 

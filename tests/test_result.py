@@ -42,9 +42,9 @@ class TestOneEntity:
             authors = (await conn.execute(sa.select(Author).order_by(Author.id))).scalars().all()
         assert [a.name for a in authors] == ["ada", "brian", "carol", "dan"]
 
-    async def test_tuples_is_the_row_shape(self, engine):
+    async def test_a_row_is_a_tuple(self, engine):
         async with engine.connect() as conn:
-            rows = (await conn.execute(sa.select(Author).order_by(Author.id))).tuples().all()
+            rows = (await conn.execute(sa.select(Author).order_by(Author.id))).all()
         assert rows[0][0].name == "ada"
 
     async def test_attribute_access_by_entity_name(self, engine):
@@ -352,5 +352,5 @@ class TestBothTracksAgree:
         statement = sa.select(Author.name, Author.id).order_by(Author.id)
         async with engine.connect() as conn:
             hot = await conn.fetch_all(statement)
-            compat = (await conn.execute(statement)).tuples().all()
+            compat = (await conn.execute(statement)).all()
         assert hot == compat

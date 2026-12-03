@@ -175,11 +175,11 @@ class AsyncpgDriver(Driver):
 
         SQLAlchemy's adapter starts it lazily on the first statement through *its own*
         cursor, which rowform never uses — so without this a scope had no atomicity.
-        Driving the adapter's private `_started`/`_start_transaction` keeps its
+        Driving the adapter's private `_transaction`/`_start_transaction` keeps its
         `commit()`/`rollback()` in charge of ending it.
         """
         adapted = sa_conn.sync_connection.connection.dbapi_connection
-        if not adapted._started:
+        if adapted._transaction is None:
             await adapted._start_transaction()
 
     @cached_property
