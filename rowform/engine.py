@@ -29,6 +29,7 @@ from .errors import (
     EngineStateError,
     StatementError,
 )
+from .planner import models_selected
 from .query import CoreQuery, _one_row
 
 _LOG = logging.getLogger("rowform")
@@ -137,7 +138,9 @@ class Engine:
 
         An INSERT/UPDATE compiles once per set of parameter keys (an executemany's
         first set), as Core does: a column the parameters leave out then gets its
-        `default=`/`onupdate=`, or the server's, rather than NULL.
+        `default=`/`onupdate=`, or the server's, rather than NULL. The models the
+        statement selects are part of the key because they decide the row shape and
+        `alias(of=...)` keeps them out of SQLAlchemy's.
         """
         if isinstance(statement, CoreQuery):
             # Another driver's paramstyle would fail as a cryptic driver error.
@@ -156,7 +159,7 @@ class Engine:
             # compile fresh; the compiled object then holds this statement's literals.
             return CoreQuery(statement, self.dialect, column_keys), None
         queries = self._queries
-        key = cache_key.key if column_keys is None else (cache_key.key, column_keys)
+        key = (cache_key.key, column_keys, models_selected(statement))
         query = queries.get(key)
         if query is None:
             query = queries[key] = CoreQuery(statement, self.dialect, column_keys)
