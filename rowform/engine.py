@@ -152,14 +152,14 @@ class Engine:
             return None
         return statement.get_execution_options().get("schema_translate_map")
 
-    async def _know_default_schema(self, statement: Any) -> None:
-        """A map that sends a schema to the default one needs the default's name,
-        which SQLAlchemy learns on a dialect's first connection. A one-shot compiles
-        before it checks one out, so the first on a new engine opens one for that.
+    async def _meet_the_server(self) -> None:
+        """SQLAlchemy learns the server on a dialect's first connection, and the
+        compiler reads what it learned: the version, the default schema. A one-shot
+        compiles before it checks a connection out, so the first on a new engine
+        opens one for that; the pool keeps it for the statement itself.
         """
-        if self._schema_map(statement, None):
-            async with self.sa_engine.connect():
-                pass
+        async with self.sa_engine.connect():
+            pass
 
     def _query_for(
         self, statement: Any, params: Any = None, options: Any = None
@@ -274,7 +274,7 @@ class Engine:
         """
         self._reject_if_in_transaction("fetch_all")
         if self.dialect.default_schema_name is None:
-            await self._know_default_schema(statement)
+            await self._meet_the_server()
         query, extracted, status, schema_map = self._require_rows(statement, params)
         rows, hydrate = await self._run(
             query, params, self._acquire_for(query), extracted, status, schema_map
@@ -331,7 +331,7 @@ class Engine:
         if chunk < 1:
             raise ConfigurationError(f"chunk must be at least 1, got {chunk}")
         if self.dialect.default_schema_name is None:
-            await self._know_default_schema(statement)
+            await self._meet_the_server()
         query, extracted, status, schema_map = self._require_rows(statement, params)
         if acquire is None:
             acquire = self._acquire_for(query, stream=True)
@@ -385,7 +385,7 @@ class Engine:
         """
         self._reject_if_in_transaction("fetch_one")
         if self.dialect.default_schema_name is None:
-            await self._know_default_schema(statement)
+            await self._meet_the_server()
         query, extracted, status, schema_map = self._require_rows(
             _one_row(statement), params
         )
@@ -410,7 +410,7 @@ class Engine:
     async def _execute_scoped(self, statement: Any, parameters: Any, params: dict[str, Any]) -> Any:
         """`execute()` past the in-transaction guard, so `scalar()`/`scalars()` share it."""
         if self.dialect.default_schema_name is None:
-            await self._know_default_schema(statement)
+            await self._meet_the_server()
         resolved = self._query_for(statement, parameters or params)
         many = isinstance(parameters, (list, tuple))
         async with self._scope(commit=many or not resolved[0].is_select) as conn:

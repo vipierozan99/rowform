@@ -320,6 +320,12 @@ SQLAlchemy's structural cache key anyway; this is convenience, not speed. It
 compiles without parameter keys, so a prepared `insert(table)` lists every column;
 pass a bare statement to have omitted columns defaulted.
 
+SQLAlchemy learns the server (its version, its default schema) on an engine's
+first connection, and the compiler reads that. The first one-shot on a new engine
+therefore connects before it compiles. `prepare()` is synchronous and cannot: on
+an engine that has never connected it compiles with SQLAlchemy's defaults, so
+prepare after the first query, or inside a scope's lifetime.
+
 ## `rf.Connection`
 
 Yielded by `connect()` and `begin()`. Two tracks, told apart by name.
