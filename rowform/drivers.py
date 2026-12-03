@@ -153,6 +153,11 @@ class SqliteDriver(Driver):
         silently survives the outer rollback.
         """
         sync = engine.sync_engine
+        # An `execution_options()` clone shares its parent's pool and fires its
+        # parent's listeners with its own, so the listeners go on the root
+        # (`_proxied`, SQLAlchemy-private): on both, `BEGIN` would be sent twice.
+        while (parent := getattr(sync, "_proxied", None)) is not None:
+            sync = parent
         if getattr(sync, "_rowform_sqlite_configured", False):
             return
         sync._rowform_sqlite_configured = True

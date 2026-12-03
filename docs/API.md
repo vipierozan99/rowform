@@ -124,7 +124,8 @@ passed**: pool `connect` sets `isolation_level=None`, and engine `begin` sends a
 literal `BEGIN`. This is SQLAlchemy's documented pysqlite recipe (without it
 `begin_nested()` savepoints silently land outside their transaction), and it
 changes transaction behaviour for every user of that `AsyncEngine`, not only
-rowform.
+rowform. Given an `engine.execution_options(...)` clone, the listeners go on
+the engine it was cloned from, which shares its pool.
 
 Attributes: `sa_engine`, `dialect` (the engine's own, `initialize()`d), `driver`,
 `observer` and `around` (both reassignable), `cached_statements`.

@@ -56,6 +56,8 @@ classifiers = [
 # `compiled.insert_prefetch`/`update_prefetch`, `_within_exec_param_key_getter` and
 # `Column._default_description_tuple`/`_onupdate_description_tuple` (Python-side
 # column defaults, pinned by `tests/test_engines.py::TestColumnDefaults`),
+# `OptionEngine._proxied` (sqlite's `BEGIN` listener, pinned by
+# `tests/test_transactions.py::TestSqliteEnginesThatShareAPool`),
 # `util.await_only`, and the asyncpg adapter's `_transaction`/`_start_transaction`
 # and `_asyncpg_error_translate` (pinned by `tests/test_driver_errors.py`), its
 # prepared-statement cache — `_prepare`, `_prepared_statement_cache` and its

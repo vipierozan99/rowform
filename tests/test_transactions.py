@@ -325,3 +325,35 @@ class TestSqliteBeginCost:
             await conn.fetch_all(sa.select(Author))
 
         assert [hop for hop in hops if "BEGIN" in hop] == ["execute BEGIN"], hops
+
+
+class TestSqliteEnginesThatShareAPool:
+    """`engine.execution_options(...)` returns a second engine over the same pool,
+    whose events include the first's. The explicit `BEGIN` (`SqliteDriver.configure`)
+    registered on both was sent twice, and sqlite refused the second — for Core's
+    own statements on that engine too, not only rowform's.
+    """
+
+    @pytest.mark.parametrize("order", ["parent first", "clone first", "clone only"])
+    async def test_each_transaction_begins_once(self, sqlite_path, order):
+        async with sqlite_db(sqlite_path) as db:
+            await seed(db)
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        parent = create_async_engine(f"sqlite+aiosqlite:///{sqlite_path}")
+        clone = parent.execution_options(stream_results=False)
+        wrap = {"parent first": [parent, clone], "clone first": [clone, parent], "clone only": [clone]}
+        engines = [rf.Engine(engine) for engine in wrap[order]]
+        try:
+            for db in engines:
+                async with db.begin() as conn:
+                    assert len(await conn.fetch_all(sa.select(Author))) == 4
+                    async with conn.begin_nested() as savepoint:
+                        await conn.execute(sa.delete(Author.__table__))
+                        await savepoint.rollback()
+                    assert len(await conn.fetch_all(sa.select(Author))) == 4
+            for engine in (parent, clone):
+                async with engine.begin() as conn:
+                    assert len((await conn.execute(sa.select(Author))).all()) == 4
+        finally:
+            await parent.dispose()
