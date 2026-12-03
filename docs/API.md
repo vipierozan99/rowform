@@ -207,7 +207,9 @@ the first had is an error, as in Core.
 A list of parameter sets is compiled as an executemany, as Core compiles one, and
 cached apart from the single execute: an `INSERT` for one set asks for its
 generated key back (`RETURNING`), one for many does not. Unlike Core, a list of
-one set is still an executemany.
+one set is still an executemany. This holds for a statement; a `CoreQuery` from
+`engine.prepare()` was compiled once, as a single execute, and runs as that
+whatever it is given.
 
 #### `await engine.scalar(...)` / `await engine.scalars(...)`
 
