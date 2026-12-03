@@ -244,21 +244,21 @@ class Connection:
     async def fetch_all(self, statement: CoreQuery[R], **params: Any) -> list[R]: ...
 
     @overload
-    async def fetch_all(self, statement: Select[tuple[R]], **params: Any) -> list[R]: ...
+    async def fetch_all(self, statement: Select[R], **params: Any) -> list[R]: ...
 
     @overload
     async def fetch_all(
-        self, statement: Select[tuple[R, R2]], **params: Any
+        self, statement: Select[R, R2], **params: Any
     ) -> list[tuple[R, R2]]: ...
 
     @overload
     async def fetch_all(
-        self, statement: Select[tuple[R, R2, R3]], **params: Any
+        self, statement: Select[R, R2, R3], **params: Any
     ) -> list[tuple[R, R2, R3]]: ...
 
     @overload
     async def fetch_all(
-        self, statement: Select[tuple[R, R2, R3, R4]], **params: Any
+        self, statement: Select[R, R2, R3, R4], **params: Any
     ) -> list[tuple[R, R2, R3, R4]]: ...
 
     @overload
@@ -278,21 +278,21 @@ class Connection:
     async def fetch_one(self, statement: CoreQuery[R], **params: Any) -> R | None: ...
 
     @overload
-    async def fetch_one(self, statement: Select[tuple[R]], **params: Any) -> R | None: ...
+    async def fetch_one(self, statement: Select[R], **params: Any) -> R | None: ...
 
     @overload
     async def fetch_one(
-        self, statement: Select[tuple[R, R2]], **params: Any
+        self, statement: Select[R, R2], **params: Any
     ) -> tuple[R, R2] | None: ...
 
     @overload
     async def fetch_one(
-        self, statement: Select[tuple[R, R2, R3]], **params: Any
+        self, statement: Select[R, R2, R3], **params: Any
     ) -> tuple[R, R2, R3] | None: ...
 
     @overload
     async def fetch_one(
-        self, statement: Select[tuple[R, R2, R3, R4]], **params: Any
+        self, statement: Select[R, R2, R3, R4], **params: Any
     ) -> tuple[R, R2, R3, R4] | None: ...
 
     @overload
@@ -310,22 +310,22 @@ class Connection:
 
     @overload
     def fetch_iter(
-        self, statement: Select[tuple[R]], *, chunk: int = ..., **params: Any
+        self, statement: Select[R], *, chunk: int = ..., **params: Any
     ) -> AsyncIterator[R]: ...
 
     @overload
     def fetch_iter(
-        self, statement: Select[tuple[R, R2]], *, chunk: int = ..., **params: Any
+        self, statement: Select[R, R2], *, chunk: int = ..., **params: Any
     ) -> AsyncIterator[tuple[R, R2]]: ...
 
     @overload
     def fetch_iter(
-        self, statement: Select[tuple[R, R2, R3]], *, chunk: int = ..., **params: Any
+        self, statement: Select[R, R2, R3], *, chunk: int = ..., **params: Any
     ) -> AsyncIterator[tuple[R, R2, R3]]: ...
 
     @overload
     def fetch_iter(
-        self, statement: Select[tuple[R, R2, R3, R4]], *, chunk: int = ..., **params: Any
+        self, statement: Select[R, R2, R3, R4], *, chunk: int = ..., **params: Any
     ) -> AsyncIterator[tuple[R, R2, R3, R4]]: ...
 
     @overload

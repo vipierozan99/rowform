@@ -158,3 +158,53 @@ class TestUncacheableStatements:
         for _ in range(3):
             await db.fetch_all(stmt)
         assert db.cached_statements == 0, "a keyless statement must not enter the cache"
+
+
+class TestValuesSetWithParams:
+    """SQLAlchemy keeps what `.params()` collected beside the cache key rather
+    than in the statement's bind parameters; a bind that reads only the latter
+    finds no value."""
+
+    def floor(self) -> sa.Select:
+        return sa.select(Author.id).where(Author.id > sa.bindparam("floor")).order_by(Author.id)
+
+    async def test_they_reach_a_cached_statement(self, engine):
+        assert await engine.fetch_all(self.floor().params(floor=2)) == [3, 4]
+        assert await engine.fetch_all(self.floor().params(floor=3)) == [4]
+
+    async def test_they_reach_a_hoisted_query(self, engine):
+        hoisted = engine.prepare(self.floor().params(floor=2))
+        assert await engine.fetch_all(hoisted) == [3, 4]
+
+    async def test_an_argument_at_the_call_wins(self, engine):
+        assert await engine.fetch_all(self.floor().params(floor=3), floor=0) == [1, 2, 3, 4]
+
+
+class TestTheFloorIsWhereCacheKeysStoppedColliding:
+    """Why `sqlalchemy>=2.1.9`. Statements that share a cache key share compiled
+    SQL, so each of these ran the other statement's SQL on an earlier release."""
+
+    T = sa.table("t", sa.column("id", sa.Integer), sa.column("x", sa.Integer))
+    U = sa.table("u", sa.column("id", sa.Integer))
+
+    @staticmethod
+    def key(stmt: sa.Select) -> object:
+        return stmt._generate_cache_key().key
+
+    def test_for_update_key_share(self):
+        plain = sa.select(self.T).with_for_update()
+        assert self.key(plain) != self.key(sa.select(self.T).with_for_update(key_share=True))
+
+    def test_in_with_a_none_among_the_values(self):
+        """An expanding IN is one entry whatever its length, `None` included."""
+        two = sa.select(self.T).where(self.T.c.x.in_([1, None]))
+        three = sa.select(self.T).where(self.T.c.x.in_([1, 2, None]))
+        assert self.key(two) == self.key(three)
+
+    def test_correlate_none(self):
+        def inner() -> sa.Select:
+            return sa.select(self.U.c.id).where(self.U.c.id == self.T.c.id)
+
+        correlated = sa.select(self.T.c.id, inner().scalar_subquery())
+        uncorrelated = sa.select(self.T.c.id, inner().correlate(None).scalar_subquery())
+        assert self.key(correlated) != self.key(uncorrelated)
