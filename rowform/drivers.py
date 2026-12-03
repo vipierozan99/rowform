@@ -198,6 +198,10 @@ class SqliteDriver(Driver):
 
     async def execute(self, conn, sql, params):
         cursor = await conn.execute(sql, params or ())  # unclosed — see fetch()
+        if cursor.description is not None:
+            # Core's implicit RETURNING of a generated key: nobody reads it here,
+            # and sqlite refuses to commit past an unread row.
+            await cursor.fetchall()
         return cursor.rowcount
 
     async def execute_many(self, conn, sql, params):
