@@ -50,6 +50,7 @@ class CoreQuery(Generic[R]):
         dialect: Any,
         column_keys: tuple[str, ...] | None = None,
         schema_map: Any = None,
+        for_executemany: bool = False,
     ):
         #: Kept so an engine can refuse a `CoreQuery` compiled for another driver.
         self.dialect = dialect
@@ -68,7 +69,9 @@ class CoreQuery(Generic[R]):
         #: schema, which `bind()` fills in for each execution. Which map it was
         #: does not matter, only whether it names the default schema, as in Core.
         self._translates = bool(schema_map)
-        options = {"column_keys": keys, "linting": linting}
+        # An executemany compiles differently, as in Core: an INSERT does not ask
+        # for its generated key back, which sqlite's executemany would refuse.
+        options = {"column_keys": keys, "linting": linting, "for_executemany": for_executemany}
         if schema_map:
             options["schema_translate_map"] = schema_map
         if cache_key is not None:

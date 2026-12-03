@@ -173,7 +173,8 @@ class Engine:
 
         An INSERT/UPDATE compiles once per set of parameter keys (an executemany's
         first set), as Core does: a column the parameters leave out then gets its
-        `default=`/`onupdate=`, or the server's, rather than NULL. The models the
+        `default=`/`onupdate=`, or the server's, rather than NULL. An executemany is
+        compiled as one and kept apart from a single execute, also as Core does. The models the
         statement selects are part of the key because they decide the row shape and
         `alias(of=...)` keeps them out of SQLAlchemy's.
         """
@@ -197,11 +198,12 @@ class Engine:
             return statement, None, None, schema_map
         schema_map = self._schema_map(statement, options)
         column_keys = _column_keys(statement, params)
+        many = isinstance(params, (list, tuple))
         cache_key = statement._generate_cache_key()
         if cache_key is None:
             # Uncacheable construct (e.g. `postgresql.insert()`, `inherit_cache=False`):
             # compile fresh; the compiled object then holds this statement's literals.
-            query = CoreQuery(statement, self.dialect, column_keys, schema_map)
+            query = CoreQuery(statement, self.dialect, column_keys, schema_map, many)
             warnings.warn(
                 f"SQLAlchemy gave this statement no cache key, so it is compiled on "
                 f"every call: {query.sql}",
@@ -210,18 +212,18 @@ class Engine:
             )
             return query, None, CacheStats.NO_CACHE_KEY, schema_map
         queries = self._queries
-        key = (cache_key.key, column_keys, models_selected(statement), bool(schema_map))
+        key = (cache_key.key, column_keys, models_selected(statement), bool(schema_map), many)
         query = queries.get(key)
         status = CacheStats.CACHE_HIT
         if query is None:
             status = CacheStats.CACHE_MISS
-            query = queries[key] = CoreQuery(statement, self.dialect, column_keys, schema_map)
+            query = queries[key] = CoreQuery(statement, self.dialect, column_keys, schema_map, many)
             if self._cache_size is not None and len(queries) > self._cache_size:
                 queries.popitem(last=False)
         else:
             queries.move_to_end(key)
             if self._verify:
-                fresh = CoreQuery(statement, self.dialect, column_keys, schema_map)
+                fresh = CoreQuery(statement, self.dialect, column_keys, schema_map, many)
                 verify(query, fresh, cache_key)
         return query, cache_key, status, schema_map
 
