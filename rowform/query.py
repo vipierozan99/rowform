@@ -8,6 +8,7 @@ hydrator. `fetch_all` builds and caches one per structural cache key.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Any, Generic, TypeVar
 
 from sqlalchemy import Select
@@ -15,7 +16,7 @@ from sqlalchemy.engine.result import SimpleResultMetaData
 from sqlalchemy.sql import compiler
 
 from .compile import compile_hydrator
-from .errors import PlanError, UnsupportedError
+from .errors import PlanError, StatementError, UnsupportedError
 from .planner import Plan, plan
 
 _LOG = logging.getLogger("rowform")
@@ -140,17 +141,7 @@ class CoreQuery(Generic[R]):
         does (`_render_schema_translates`, SQLAlchemy-private).
         """
         compiled = self._compiled
-        literals, collected = None, self._collected
-        if extracted is not None:
-            literals, collected = extracted.bindparams, extracted.params
-        if collected:
-            params = {**collected, **(params or {})}
-        values = compiled.construct_params(
-            params or None, extracted_parameters=literals, escape_names=False
-        )
-        if self._prefetch:
-            _fill_defaults(self._prefetch, values, params or {})
-
+        values = self._values(params, extracted)
         if self._expanding:
             state = compiled._process_parameters_for_postcompile(values)
             sql, bound = state.statement, self._shape(
@@ -163,6 +154,47 @@ class CoreQuery(Generic[R]):
         if self._translates:
             sql = compiled.preparer._render_schema_translates(sql, schema_map or {})
         return sql, bound
+
+    def _values(self, params: dict[str, Any] | None, extracted: Any) -> dict[str, Any]:
+        """Every bind's value by name, before the bind processors: the caller's,
+        the statement's own literals, and the Python-side defaults."""
+        literals, collected = None, self._collected
+        if extracted is not None:
+            literals, collected = extracted.bindparams, extracted.params
+        if collected:
+            params = {**collected, **(params or {})}
+        values = self._compiled.construct_params(
+            params or None, extracted_parameters=literals, escape_names=False
+        )
+        if self._prefetch:
+            _fill_defaults(self._prefetch, values, params or {})
+        return values
+
+    def bind_many(
+        self, sets: Sequence[dict[str, Any]], extracted: Any = None, schema_map: Any = None
+    ) -> tuple[str, list[Any], list[dict[str, Any]]]:
+        """`bind()` for an executemany: one SQL string, each set in the driver's
+        shape, and each set's values by name, which Core's insertmanyvalues sorts
+        returned rows by.
+        """
+        if self._expanding:
+            # A post-compile bind rewrites the SQL per set; psycopg would silently
+            # write the wrong rows.
+            raise StatementError(
+                "an executemany cannot run a statement whose SQL is rewritten per "
+                "parameter set by a post-compile bind — an expanding bind (an IN "
+                "over a list) or a literal-execute bind: each set would need its "
+                "own SQL, and executemany sends one statement for all of them. Run "
+                "each set with its own execute(), under one transaction if they "
+                "must stay atomic."
+            )
+        compiled = self._compiled
+        values = [self._values(each, extracted) for each in sets]
+        bound = [self._shape(each, compiled._bind_processors, self._keys) for each in values]
+        sql = self.sql
+        if self._translates:
+            sql = compiled.preparer._render_schema_translates(sql, schema_map or {})
+        return sql, bound, values
 
     def _shape(self, values: dict[str, Any], processors: Any, keys: tuple[str, ...]) -> Any:
         if self._positional:

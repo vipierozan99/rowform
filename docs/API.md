@@ -206,10 +206,20 @@ the first had is an error, as in Core.
 
 A list of parameter sets is compiled as an executemany, as Core compiles one, and
 cached apart from the single execute: an `INSERT` for one set asks for its
-generated key back (`RETURNING`), one for many does not. Unlike Core, a list of
-one set is still an executemany. This holds for a statement; a `CoreQuery` from
+generated key back (`RETURNING`), one for many does not. A list of one set is a
+single execute, as in Core. This holds for a statement; a `CoreQuery` from
 `engine.prepare()` was compiled once, as a single execute, and runs as that
 whatever it is given.
+
+An `INSERT ... RETURNING` with many sets returns every row, by Core's
+"insertmanyvalues": it runs as multi-row statements, a page of sets each
+(`insertmanyvalues_page_size`, on `create_async_engine` or as an execution
+option; 1000 by default), with
+the same SQL and the same rows as Core. Rows come back in parameter order only
+with `.returning(..., sort_by_parameter_order=True)`. The observer is called once
+per statement sent. An `UPDATE` or `DELETE` with `RETURNING` and many sets is a
+`StatementError`, as Core refuses it on these dialects. `execute_many()` is
+unchanged: one driver executemany, the driver's report, no rows.
 
 #### `await engine.scalar(...)` / `await engine.scalars(...)`
 

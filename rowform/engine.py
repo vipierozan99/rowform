@@ -139,18 +139,21 @@ class Engine:
         """
         return CoreQuery(statement, self.dialect, None, self._schema_map(statement, None))
 
-    def _schema_map(self, statement: Any, options: Any) -> Any:
-        """The `schema_translate_map` in force for `statement`, from the execution
-        options of the connection running it (`options`; the engine's when None)
-        and then the statement's own, in Core's order of precedence.
+    def _option(self, name: str, statement: Any, options: Any) -> Any:
+        """The execution option in force for `statement`, from the options of the
+        connection running it (`options`; the engine's when None) and then the
+        statement's own, in Core's order of precedence.
         """
         if options is None:
             options = self.sa_engine.sync_engine.get_execution_options()
-        if "schema_translate_map" in options:
-            return options["schema_translate_map"]
+        if name in options:
+            return options[name]
         if isinstance(statement, CoreQuery):
             return None
-        return statement.get_execution_options().get("schema_translate_map")
+        return statement.get_execution_options().get(name)
+
+    def _schema_map(self, statement: Any, options: Any) -> Any:
+        return self._option("schema_translate_map", statement, options)
 
     async def _meet_the_server(self) -> None:
         """SQLAlchemy learns the server on a dialect's first connection, and the
@@ -413,8 +416,10 @@ class Engine:
         """`execute()` past the in-transaction guard, so `scalar()`/`scalars()` share it."""
         if self.dialect.default_schema_name is None:
             await self._meet_the_server()
-        resolved = self._query_for(statement, parameters or params)
         many = isinstance(parameters, (list, tuple))
+        if many and len(parameters) == 1 and not params:
+            parameters, many = parameters[0], False  # as `_execute_any` reads it
+        resolved = self._query_for(statement, parameters or params)
         async with self._scope(commit=many or not resolved[0].is_select) as conn:
             return await conn._execute_any(statement, parameters, params, resolved)
 
@@ -805,6 +810,57 @@ class Engine:
         self._observe(observer, sql, start, len(rows), status)
         return rows, hydrate
 
+    async def _run_many(
+        self,
+        query: CoreQuery[Any],
+        sets: Sequence[dict[str, Any]],
+        acquire: Any,
+        extracted: Any,
+        status: CacheStats | None,
+        schema_map: Any,
+        page_size: int | None,
+    ) -> Any:
+        """`_run` for many parameter sets, by Core's "insertmanyvalues": the INSERT
+        is rewritten into multi-row statements, a page of sets each, and their
+        RETURNING rows collected. The rewriting and the sorting of rows into
+        parameter order are SQLAlchemy's own (`_deliver_insertmanyvalues_batches`,
+        private), so the SQL and the rows are Core's.
+        """
+        compiled = query._compiled
+        imv = compiled._insertmanyvalues
+        if imv is None:
+            raise StatementError(
+                f"{self.dialect.name}+{self.dialect.driver} cannot return rows from "
+                f"an executemany of this statement, as in Core: RETURNING over many "
+                f"parameter sets is for a plain INSERT only. Run each one with its "
+                f"own execute(), or leave the RETURNING out: {query.sql}"
+            )
+        sql, bound, values = query.bind_many(sets, extracted, schema_map)
+        context = _ManyContext(compiled, values, schema_map, page_size)
+        batches = self.dialect._deliver_insertmanyvalues_batches(
+            None, context, sql, bound, None, context
+        )
+        observer = self.observer
+        codes: list[Any] = []
+        async with acquire() as conn:
+            # Resuming the generator is what sorts the batch just fetched.
+            for batch in batches:
+                start = perf_counter() if observer is not None else 0.0
+                context.fetched, description = await self._fetch(
+                    conn, batch.replaced_statement, batch.replaced_parameters, True
+                )
+                codes = self.driver.type_codes(description)
+                context.description = [(None, code) for code in codes]
+                self._observe(
+                    observer, batch.replaced_statement, start, len(context.fetched), status
+                )
+        rows = context._insertmanyvalues_rows
+        # Columns SQLAlchemy added to RETURNING to sort by; the caller asked for none.
+        extra = imv.num_sentinel_columns if imv.sentinel_columns is not None else 0
+        if extra:
+            rows, codes = [row[:-extra] for row in rows], codes[:-extra]
+        return rows, query.hydrator(self.dialect, codes, list)
+
     async def _fetch(self, conn: Any, sql: str, bound: Any, describe: bool) -> Any:
         """`driver.fetch`, inside `around`. A statement the schema changed under, with
         no transaction open, is prepared again and run once more, as asyncpg does for
@@ -894,6 +950,31 @@ class Engine:
         """
         if observer is not None:
             observer(sql, perf_counter() - start, rows, status)
+
+
+class _ManyContext:
+    """What `dialect._deliver_insertmanyvalues_batches` reads from Core's execution
+    context and from its cursor; one object stands in for both.
+    """
+
+    def __init__(
+        self,
+        compiled: Any,
+        values: list[dict[str, Any]],
+        schema_map: Any,
+        page_size: int | None,
+    ):
+        self.compiled = compiled
+        self.compiled_parameters = values
+        self.execution_options: dict[str, Any] = {"schema_translate_map": schema_map or {}}
+        if page_size is not None:
+            self.execution_options["insertmanyvalues_page_size"] = page_size
+        self.description: list[Any] = []
+        self.fetched: Any = ()
+        self._insertmanyvalues_rows: list[Any] = []
+
+    def fetchall_for_returning(self, cursor: Any) -> Any:
+        return self.fetched
 
 
 def _frames_to_caller() -> int:

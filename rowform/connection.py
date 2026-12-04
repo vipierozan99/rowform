@@ -185,6 +185,9 @@ class Connection:
                 "each set is its own, so there is nothing for them to merge into. "
                 f"Put {', '.join(sorted(params))} in every dict instead."
             )
+        if many and len(parameters) == 1:
+            # One set is a single execute, as in Core: its RETURNING comes back.
+            parameters, many = parameters[0], False
         query, extracted, status, schema_map = (
             resolved
             if resolved is not None
@@ -194,8 +197,17 @@ class Connection:
                 self._options(),
             )
         )
+        if many and parameters and query.returns_rows:
+            page_size = engine._option("insertmanyvalues_page_size", statement, self._options())
+            rows, hydrate = await engine._run_many(
+                query, parameters, self._pinned, extracted, status, schema_map, page_size
+            )
+            plan = query.entities
+            assert plan is not None  # returns_rows guarantees it
+            return _result.result_for(plan, query.result_metadata, hydrate(rows))
         if many:
-            return _result.no_rows(await self._execute_many(query, extracted, parameters, status, schema_map)
+            return _result.no_rows(
+                await self._execute_many(query, extracted, parameters, status, schema_map)
             )
         bound = {**(parameters or {}), **params}
         if not query.returns_rows:
@@ -391,22 +403,9 @@ class Connection:
         if not params:
             return None
         engine = self._engine
-        if query._expanding:
-            # A post-compile bind rewrites the SQL per set; psycopg would silently
-            # write the wrong rows.
-            raise StatementError(
-                "execute_many cannot run a statement whose SQL is rewritten per "
-                "parameter set by a post-compile bind — an expanding bind (an IN "
-                "over a list) or a literal-execute bind: each set would need its "
-                "own SQL, and executemany sends one statement for all of them. Run "
-                "each set with its own execute(), under one transaction if they "
-                "must stay atomic."
-            )
-        shaped = [query.bind(each, extracted, schema_map) for each in params]
-        sql = shaped[0][0]
+        sql, bound_sets, _ = query.bind_many(params, extracted, schema_map)
         observer = engine.observer
         start = perf_counter() if observer is not None else 0.0
-        bound_sets = [bound for _, bound in shaped]
         with engine._around(sql):
             try:
                 report = await engine.driver.execute_many(self._native, sql, bound_sets)
