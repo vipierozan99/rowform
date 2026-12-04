@@ -207,9 +207,8 @@ the first had is an error, as in Core.
 A list of parameter sets is compiled as an executemany, as Core compiles one, and
 cached apart from the single execute: an `INSERT` for one set asks for its
 generated key back (`RETURNING`), one for many does not. A list of one set is a
-single execute, as in Core. This holds for a statement; a `CoreQuery` from
-`engine.prepare()` was compiled once, as a single execute, and runs as that
-whatever it is given.
+single execute, as in Core. A `CoreQuery` from `engine.prepare()` does the same;
+see below.
 
 An `INSERT ... RETURNING` with many sets returns every row, by Core's
 "insertmanyvalues": it runs as multi-row statements, a page of sets each
@@ -333,9 +332,14 @@ exception is `.orig.__cause__`). Inside a pipeline the error has no `.statement`
 ### `engine.prepare(statement) -> CoreQuery`
 
 Compiles once for this engine's dialect. A bare statement is cached under
-SQLAlchemy's structural cache key anyway; this is convenience, not speed. It
-compiles without parameter keys, so a prepared `insert(table)` lists every column;
-pass a bare statement to have omitted columns defaulted.
+SQLAlchemy's structural cache key anyway; this is convenience, not speed.
+
+`prepare()` cannot know the parameters a query will run with, and Core compiles
+an `INSERT`/`UPDATE` for them. So a prepared write is compiled again the first
+time it runs with a new set of parameter keys, or with many sets, and keeps each
+compile, as the cache would for a bare statement. Its SQL is Core's: a column the
+parameters omit gets its default, and a key beside `.values()` is one more column
+to set. A read compiles once.
 
 SQLAlchemy learns the server (its version, its default schema) on an engine's
 first connection, and the compiler reads that. The first one-shot on a new engine

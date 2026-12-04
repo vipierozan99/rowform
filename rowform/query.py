@@ -30,16 +30,21 @@ class CoreQuery(Generic[R]):
     __slots__ = (
         "_codes",
         "_collected",
+        "_column_keys",
         "_compiled",
         "_described",
         "_expanding",
+        "_for_many",
         "_hydrate",
         "_keys",
         "_metadata",
         "_plan",
         "_positional",
         "_prefetch",
+        "_schema_map",
         "_translates",
+        "_variants",
+        "_writes",
         "dialect",
         "is_select",
         "sql",
@@ -78,6 +83,15 @@ class CoreQuery(Generic[R]):
         if cache_key is not None:
             options["cache_key"] = cache_key
         compiled = self._compiled = statement.compile(dialect=dialect, **options)
+        # What `_variant()` compiles again with, and what this compile is for.
+        self._column_keys, self._schema_map = column_keys, schema_map
+        self._for_many = for_executemany
+        #: Core compiles an INSERT/UPDATE per parameter key set and for one set or
+        #: many; a read compiles the same whatever its parameters.
+        self._writes = bool(
+            getattr(statement, "is_insert", False) or getattr(statement, "is_update", False)
+        )
+        self._variants: dict[Any, CoreQuery[R]] | None = None
         # For an expanding statement this holds a POSTCOMPILE placeholder; `bind()`
         # returns the executable string.
         self.sql: str = compiled.string
@@ -154,6 +168,23 @@ class CoreQuery(Generic[R]):
         if self._translates:
             sql = compiled.preparer._render_schema_translates(sql, schema_map or {})
         return sql, bound
+
+    def _variant(self, column_keys: tuple[str, ...] | None, many: bool) -> CoreQuery[R]:
+        """This statement compiled as Core compiles it for parameters with these
+        keys, run once or as an executemany. Built on first use and kept:
+        `prepare()` cannot know the parameters or how its query will be run.
+        """
+        if column_keys == self._column_keys and many == self._for_many:
+            return self
+        variants = self._variants
+        if variants is None:
+            variants = self._variants = {}
+        query = variants.get((column_keys, many))
+        if query is None:
+            query = variants[column_keys, many] = CoreQuery(
+                self._compiled.statement, self.dialect, column_keys, self._schema_map, many
+            )
+        return query
 
     def _values(self, params: dict[str, Any] | None, extracted: Any) -> dict[str, Any]:
         """Every bind's value by name, before the bind processors: the caller's,
