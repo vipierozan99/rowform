@@ -37,13 +37,14 @@ class CoreQuery(Generic[R]):
         "_for_many",
         "_hydrate",
         "_keys",
-        "_many",
         "_metadata",
         "_plan",
         "_positional",
         "_prefetch",
         "_schema_map",
         "_translates",
+        "_variants",
+        "_writes",
         "dialect",
         "is_select",
         "sql",
@@ -82,10 +83,15 @@ class CoreQuery(Generic[R]):
         if cache_key is not None:
             options["cache_key"] = cache_key
         compiled = self._compiled = statement.compile(dialect=dialect, **options)
-        # What `_as_executemany()` compiles again with.
+        # What `_variant()` compiles again with, and what this compile is for.
         self._column_keys, self._schema_map = column_keys, schema_map
         self._for_many = for_executemany
-        self._many: CoreQuery[R] | None = None
+        #: Core compiles an INSERT/UPDATE per parameter key set and for one set or
+        #: many; a read compiles the same whatever its parameters.
+        self._writes = bool(
+            getattr(statement, "is_insert", False) or getattr(statement, "is_update", False)
+        )
+        self._variants: dict[Any, CoreQuery[R]] | None = None
         # For an expanding statement this holds a POSTCOMPILE placeholder; `bind()`
         # returns the executable string.
         self.sql: str = compiled.string
@@ -163,22 +169,22 @@ class CoreQuery(Generic[R]):
             sql = compiled.preparer._render_schema_translates(sql, schema_map or {})
         return sql, bound
 
-    def _as_executemany(self) -> CoreQuery[R]:
-        """This statement compiled as Core compiles an executemany, built on first
-        use and kept: `prepare()` cannot know how its query will be run.
+    def _variant(self, column_keys: tuple[str, ...] | None, many: bool) -> CoreQuery[R]:
+        """This statement compiled as Core compiles it for parameters with these
+        keys, run once or as an executemany. Built on first use and kept:
+        `prepare()` cannot know the parameters or how its query will be run.
         """
-        if self._for_many:
+        if column_keys == self._column_keys and many == self._for_many:
             return self
-        many = self._many
-        if many is None:
-            many = self._many = CoreQuery(
-                self._compiled.statement,
-                self.dialect,
-                self._column_keys,
-                self._schema_map,
-                for_executemany=True,
+        variants = self._variants
+        if variants is None:
+            variants = self._variants = {}
+        query = variants.get((column_keys, many))
+        if query is None:
+            query = variants[column_keys, many] = CoreQuery(
+                self._compiled.statement, self.dialect, column_keys, self._schema_map, many
             )
-        return many
+        return query
 
     def _values(self, params: dict[str, Any] | None, extracted: Any) -> dict[str, Any]:
         """Every bind's value by name, before the bind processors: the caller's,
