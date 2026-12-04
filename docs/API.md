@@ -207,9 +207,9 @@ the first had is an error, as in Core.
 A list of parameter sets is compiled as an executemany, as Core compiles one, and
 cached apart from the single execute: an `INSERT` for one set asks for its
 generated key back (`RETURNING`), one for many does not. A list of one set is a
-single execute, as in Core. This holds for a statement; a `CoreQuery` from
-`engine.prepare()` was compiled once, as a single execute, and runs as that
-whatever it is given.
+single execute, as in Core. A `CoreQuery` from `engine.prepare()` is compiled as
+a single execute; the first time it runs with many sets it is compiled again as
+an executemany, and keeps both.
 
 An `INSERT ... RETURNING` with many sets returns every row, by Core's
 "insertmanyvalues": it runs as multi-row statements, a page of sets each

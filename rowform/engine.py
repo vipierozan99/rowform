@@ -132,7 +132,8 @@ class Engine:
     def prepare(self, statement: Any) -> CoreQuery[Any]: ...
 
     def prepare(self, statement: Any) -> Any:
-        """Compile a statement for this engine's dialect, once.
+        """Compile a statement for this engine's dialect, once, as a single execute;
+        run with many parameter sets, it compiles once more as an executemany.
 
         `fetch_all` does this for you and caches the result under SQLAlchemy's
         structural cache key; hoisting a `CoreQuery` only saves that lookup.
@@ -198,6 +199,8 @@ class Engine:
                     "map cannot apply. prepare() it on an engine whose execution "
                     "options carry the map, or pass the statement itself."
                 )
+            if isinstance(params, (list, tuple)):
+                statement = statement._as_executemany()
             return statement, None, None, schema_map
         schema_map = self._schema_map(statement, options)
         column_keys = _column_keys(statement, params)

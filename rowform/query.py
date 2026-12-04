@@ -30,15 +30,19 @@ class CoreQuery(Generic[R]):
     __slots__ = (
         "_codes",
         "_collected",
+        "_column_keys",
         "_compiled",
         "_described",
         "_expanding",
+        "_for_many",
         "_hydrate",
         "_keys",
+        "_many",
         "_metadata",
         "_plan",
         "_positional",
         "_prefetch",
+        "_schema_map",
         "_translates",
         "dialect",
         "is_select",
@@ -78,6 +82,10 @@ class CoreQuery(Generic[R]):
         if cache_key is not None:
             options["cache_key"] = cache_key
         compiled = self._compiled = statement.compile(dialect=dialect, **options)
+        # What `_as_executemany()` compiles again with.
+        self._column_keys, self._schema_map = column_keys, schema_map
+        self._for_many = for_executemany
+        self._many: CoreQuery[R] | None = None
         # For an expanding statement this holds a POSTCOMPILE placeholder; `bind()`
         # returns the executable string.
         self.sql: str = compiled.string
@@ -154,6 +162,23 @@ class CoreQuery(Generic[R]):
         if self._translates:
             sql = compiled.preparer._render_schema_translates(sql, schema_map or {})
         return sql, bound
+
+    def _as_executemany(self) -> CoreQuery[R]:
+        """This statement compiled as Core compiles an executemany, built on first
+        use and kept: `prepare()` cannot know how its query will be run.
+        """
+        if self._for_many:
+            return self
+        many = self._many
+        if many is None:
+            many = self._many = CoreQuery(
+                self._compiled.statement,
+                self.dialect,
+                self._column_keys,
+                self._schema_map,
+                for_executemany=True,
+            )
+        return many
 
     def _values(self, params: dict[str, Any] | None, extracted: Any) -> dict[str, Any]:
         """Every bind's value by name, before the bind processors: the caller's,
