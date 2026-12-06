@@ -88,7 +88,10 @@ Benchmarks = "https://github.com/vipierozan99/rowform/blob/main/docs/BENCHMARKS.
 # `prepared_statement_name_func`, which is what lets it work through a pgbouncer
 # without prepared-statement support (`tests/test_pgbouncer.py`).
 asyncpg = ["asyncpg>=0.31"]
-psycopg = ["psycopg[binary]>=3.1", "psycopg-pool>=3.2"]
+# 3.1.9 because an older psycopg does not cancel the server's statement when the
+# awaiting task is cancelled: the connection is left mid-command and a
+# transaction's rollback fails on it (`tests/test_cancellation.py`).
+psycopg = ["psycopg[binary]>=3.1.9", "psycopg-pool>=3.2"]
 sqlite = ["aiosqlite>=0.19"]
 orjson = ["orjson>=3.9"]
 
@@ -133,7 +136,7 @@ dev = [
     "hypothesis>=6.100",
     "orjson>=3.9",
     "psycopg-pool>=3.2",
-    "psycopg[binary]>=3.1",
+    "psycopg[binary]>=3.1.9",
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "pytest-cov>=7.1.0",

@@ -1755,7 +1755,7 @@ requires-dist = [
     { name = "aiosqlite", marker = "extra == 'sqlite'", specifier = ">=0.19" },
     { name = "asyncpg", marker = "extra == 'asyncpg'", specifier = ">=0.31" },
     { name = "orjson", marker = "extra == 'orjson'", specifier = ">=3.9" },
-    { name = "psycopg", extras = ["binary"], marker = "extra == 'psycopg'", specifier = ">=3.1" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'psycopg'", specifier = ">=3.1.9" },
     { name = "psycopg-pool", marker = "extra == 'psycopg'", specifier = ">=3.2" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.9,<2.2" },
 ]
@@ -1780,7 +1780,7 @@ dev = [
     { name = "coverage", specifier = ">=7.15.2" },
     { name = "hypothesis", specifier = ">=6.100" },
     { name = "orjson", specifier = ">=3.9" },
-    { name = "psycopg", extras = ["binary"], specifier = ">=3.1" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.1.9" },
     { name = "psycopg-pool", specifier = ">=3.2" },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-asyncio", specifier = ">=1.4.0" },
