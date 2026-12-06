@@ -452,6 +452,12 @@ class TestColumnDefaults:
             (9, 8, "none"),
         ]
 
+    async def test_a_multi_row_values_defaults_each_row_from_its_own(self, stamped):
+        """A default that reads its row's parameters gets that row's, as in Core."""
+        await stamped.execute(sa.insert(STAMPED).values([{"id": 1, "name": "a"}, {"id": 5, "name": "b"}]))
+        rows = (await stamped.execute(sa.select(STAMPED.c.doubled).order_by(STAMPED.c.id))).all()
+        assert [r.doubled for r in rows] == [2, 10]
+
     @pytest.mark.own_cache
     async def test_one_compile_per_key_set(self, stamped):
         before = stamped.cached_statements

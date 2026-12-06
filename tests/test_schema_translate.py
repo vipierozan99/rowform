@@ -113,6 +113,15 @@ class TestAStatementsMap:
             (2, "b"),
         ]
 
+    async def test_a_hoisted_query_keeps_it(self, plain):
+        """Prepared, the statement's own options still apply where it runs, as
+        they would to the statement."""
+        hoisted = plain.prepare(ALL.execution_options(schema_translate_map=HOME))
+        assert await plain.fetch_all(hoisted) == [(1, "a"), (2, "b")]
+        insert = sa.insert(ITEMS).execution_options(schema_translate_map=HOME)
+        await plain.execute(plain.prepare(insert), {"id": 3, "name": "c"})
+        assert await plain.fetch_all(hoisted) == [(1, "a"), (2, "b"), (3, "c")]
+
 
 class TestOneStatementManyMaps:
     async def test_with_and_without_a_map_are_two_statements(self, plain):

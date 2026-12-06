@@ -7,11 +7,13 @@ gets a default from one of four places, and a RETURNING over many sets is
 rewritten into pages. Each of those was first tested with cases someone thought
 of, and each had a bug in a case nobody did.
 
-So here the *execution* is generated: the statement, the keys of every parameter
-set, whether it is one set or many, RETURNING or not, prepared or not, on the
-engine or in a scope. Core and rowform each run it against an empty copy of the
-same table, and must send the same SQL, return the same rows and leave the same
-rows behind, or both refuse.
+So here the *execution* is generated: the statement (with literals or a
+multi-row VALUES, an ON CONFLICT clause, a WHERE by key or by an expanding IN),
+the keys of every parameter set, none, one set or many, RETURNING or not,
+prepared or not, on the engine or in a scope, and a `schema_translate_map` on
+the engine, the scope or the statement. Core and rowform each run it against the
+same freshly reset table, and must send the same SQL, return the same rows and
+leave the same rows behind, or both refuse.
 
 All three drivers, because the differences are per driver: sqlite's executemany
 refuses a statement that returns rows, and psycopg binds by name.
@@ -29,6 +31,7 @@ import sqlalchemy as sa
 from conftest import engine_at, pg_url, sqlite_url
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from sqlalchemy.dialects import postgresql, sqlite
 
 import rowform as rf
 
@@ -59,6 +62,11 @@ T = sa.Table(
     sa.Column("stamp", sa.Integer, onupdate=9),
 )
 
+#: `T` declared in a schema that does not exist, so it is reached only through
+#: `MAP`: a map that went unread fails instead of passing by accident.
+TENANT = T.to_metadata(sa.MetaData(), schema="tenant")
+MAP = {"tenant": None}
+
 # No NUL (postgres and sqlite refuse it in TEXT) and no surrogates.
 TEXT = st.text(
     alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\x00"),
@@ -81,70 +89,139 @@ COLUMNS = sorted(VALUES)
 #: What either side raises when it refuses an execution.
 REFUSALS = (sa.exc.SQLAlchemyError, rf.RowformError)
 SEEDED = [1, 2, 3]
+#: Keys for an INSERT that names its own: some collide with `SEEDED`.
+IDS = st.sampled_from([1, 2, 3, 4, 5])
 
 
 def _keys(**kwargs: Any) -> st.SearchStrategy[list[str]]:
     return st.lists(st.sampled_from(COLUMNS), unique=True, **kwargs)
 
 
+def _later(draw, first: list[str]) -> list[str]:
+    """A later set's or row's keys: may name columns the first did not, or lack
+    one it had."""
+    keys = list(first) + [key for key in draw(_keys(max_size=2)) if key not in first]
+    if keys and draw(st.integers(0, 9)) == 0:
+        keys.remove(draw(st.sampled_from(keys)))
+    return keys
+
+
+def _values(draw, keys: list[str]) -> dict[str, Any]:
+    return {key: draw(IDS if key == "id" else VALUES[key]) for key in keys}
+
+
 @st.composite
 def executions(draw) -> dict[str, Any]:
     """One write and everything about how it is run."""
     kind = draw(st.sampled_from(["insert", "insert", "update", "delete"]))
-    first = draw(_keys(max_size=5)) if kind != "delete" else []
-    count = draw(st.sampled_from([1, 1, 2, 3, 5]))
+    insert = kind == "insert"
+    # An INSERT that may collide names its key; the table is seeded for it.
+    conflict = draw(st.sampled_from([None, None, "nothing", "update"])) if insert else None
+    own_key = ["id"] if conflict else []
+    where = None if insert else draw(st.sampled_from(["one", "one", "in-bind", "in-literal"]))
+
+    rows = None
+    if insert and draw(st.integers(0, 3)) == 0:
+        # A multi-row VALUES; Core refuses parameters beside it.
+        first_row = own_key + draw(_keys(max_size=4))
+        rows = [_values(draw, first_row)]
+        rows += [_values(draw, _later(draw, first_row)) for _ in range(draw(st.integers(1, 2)))]
+        count = draw(st.sampled_from([0, 0, 0, 1, 2]))
+    elif where in ("one", "in-bind"):
+        count = draw(st.sampled_from([1, 1, 2, 3, 5]))
+    else:
+        count = draw(st.sampled_from([0, 1, 1, 2, 3, 5]))
+
+    first = (own_key + draw(_keys(max_size=5))) if kind != "delete" else []
     sets = []
     for index in range(count):
-        keys = list(first)
-        if index:
-            # A later set may name columns the first did not, or lack one it had.
-            keys += [key for key in draw(_keys(max_size=2)) if key not in keys]
-            if keys and draw(st.integers(0, 9)) == 0:
-                keys.remove(draw(st.sampled_from(keys)))
-        each = {key: draw(VALUES[key]) for key in keys}
-        if kind != "insert":
+        each = _values(draw, _later(draw, first) if index else first)
+        if where == "one":
             each["which"] = draw(st.sampled_from(SEEDED))
+        elif where == "in-bind":
+            each["ids"] = draw(st.lists(st.sampled_from([1, 2, 3, 4]), unique=True, max_size=3))
         sets.append(each)
+    if count == 0:
+        parameters = None
+    elif count == 1 and draw(st.booleans()):
+        # One set is passed bare or as a list of one; Core treats them alike.
+        parameters = sets[0]
+    else:
+        parameters = sets
+
     literals = {}
-    if kind != "delete":
+    if kind != "delete" and rows is None:
         # Written into the statement, so they reach the SQL through the cache key.
         literals = {key: draw(VALUES[key]) for key in draw(_keys(max_size=2))}
+    scoped, prepared = draw(st.booleans()), draw(st.booleans())
+    schema = draw(st.sampled_from([None, None, "engine", "scope", "statement"]))
+    if schema == "scope" and (prepared or not scoped):
+        # Without a scope there is no connection to carry it. A query prepared
+        # without the map and run under it is a refusal of rowform's own,
+        # documented, where Core would compile again.
+        schema = "statement"
     return {
         "kind": kind,
+        "where": where,
+        "in": draw(st.lists(st.sampled_from([1, 2, 3, 4]), unique=True, max_size=3)),
+        "conflict": conflict,
+        "rows": rows,
         "literals": literals,
-        # One set is passed bare or as a list of one; Core treats them alike.
-        "parameters": sets[0] if count == 1 and draw(st.booleans()) else sets,
+        "parameters": parameters,
         "returning": draw(st.none() | _keys(min_size=1, max_size=4)),
-        "sorted": kind == "insert" and draw(st.booleans()),
-        "prepared": draw(st.booleans()),
-        "scoped": draw(st.booleans()),
+        "sorted": insert and draw(st.booleans()),
+        "prepared": prepared,
+        "scoped": scoped,
+        "schema": schema,
     }
 
 
-def _statement(execution: dict[str, Any]) -> Any:
-    kind, literals = execution["kind"], execution["literals"]
+def _statement(execution: dict[str, Any], dialect: str) -> Any:
+    kind, table = execution["kind"], TENANT if execution["schema"] else T
     if kind == "insert":
-        statement = sa.insert(T)
-    elif kind == "update":
-        statement = sa.update(T).where(T.c.id == sa.bindparam("which"))
+        if execution["conflict"]:
+            statement = (postgresql if dialect == "postgresql" else sqlite).insert(table)
+        else:
+            statement = sa.insert(table)
     else:
-        statement = sa.delete(T).where(T.c.id == sa.bindparam("which"))
-    if literals:
-        statement = statement.values(**literals)
+        where = execution["where"]
+        if where == "one":
+            clause = table.c.id == sa.bindparam("which")
+        elif where == "in-bind":
+            clause = table.c.id.in_(sa.bindparam("ids", expanding=True))
+        else:
+            clause = table.c.id.in_(execution["in"])
+        statement = (sa.update if kind == "update" else sa.delete)(table).where(clause)
+    if execution["rows"] is not None:
+        statement = statement.values(execution["rows"])
+    elif execution["literals"]:
+        statement = statement.values(**execution["literals"])
+    if execution["conflict"] == "nothing":
+        statement = statement.on_conflict_do_nothing(index_elements=[table.c.id])
+    elif execution["conflict"] == "update":
+        statement = statement.on_conflict_do_update(
+            index_elements=[table.c.id],
+            set_={"n": statement.excluded.n, "shouted": "again"},
+        )
     if execution["returning"]:
         options = {"sort_by_parameter_order": True} if execution["sorted"] else {}
-        statement = statement.returning(T.c.id, *(T.c[key] for key in execution["returning"]), **options)
+        statement = statement.returning(
+            table.c.id, *(table.c[key] for key in execution["returning"]), **options
+        )
+    if execution["schema"] == "statement":
+        statement = statement.execution_options(schema_translate_map=MAP)
     return statement
 
 
-async def _reset(db: Any, kind: str) -> None:
-    """An empty table whose next generated key is 1, seeded for an UPDATE or DELETE."""
+async def _reset(db: Any, execution: dict[str, Any]) -> None:
+    """An empty table whose next generated key is 1, seeded for anything that
+    finds rows: an UPDATE, a DELETE, an INSERT that may collide."""
     async with db.sa_engine.begin() as conn:
         if db.dialect.name == "sqlite":
             await conn.execute(sa.delete(T))
         else:
             await conn.execute(sa.text(f"TRUNCATE {T.name} RESTART IDENTITY"))
-        if kind != "insert":
+        if execution["kind"] != "insert" or execution["conflict"]:
             await conn.execute(sa.insert(T), [{"id": id, "name": f"seed{id}"} for id in SEEDED])
 
 
@@ -171,12 +248,15 @@ async def _through_core(db: Any, execution: dict[str, Any]) -> dict[str, Any]:
         seen.append(sql)
 
     sync = db.sa_engine.sync_engine
-    await _reset(db, execution["kind"])
+    await _reset(db, execution)
     sa.event.listen(sync, "before_cursor_execute", record)
     outcome: dict[str, Any] = {"error": None, "rows": None}
     try:
         async with db.sa_engine.begin() as conn:
-            result = await conn.execute(_statement(execution), execution["parameters"])
+            if execution["schema"] == "scope":
+                await conn.execution_options(schema_translate_map=MAP)
+            statement = _statement(execution, db.dialect.name)
+            result = await conn.execute(statement, execution["parameters"])
             outcome["rows"] = _rows(result, execution)
     except REFUSALS as error:
         outcome["error"] = error
@@ -187,15 +267,16 @@ async def _through_core(db: Any, execution: dict[str, Any]) -> dict[str, Any]:
 
 async def _through_rowform(db: Any, execution: dict[str, Any]) -> dict[str, Any]:
     seen: list[str] = []
-    await _reset(db, execution["kind"])
-    statement = _statement(execution)
+    await _reset(db, execution)
     outcome: dict[str, Any] = {"error": None, "rows": None}
     db.observer = lambda sql, seconds, rows, cache: seen.append(sql)
     try:
+        statement = _statement(execution, db.dialect.name)
         if execution["prepared"]:
             statement = db.prepare(statement)
         if execution["scoped"]:
-            async with db.begin() as conn:
+            options = {"schema_translate_map": MAP} if execution["schema"] == "scope" else {}
+            async with db.begin(**options) as conn:
                 result = await conn.execute(statement, execution["parameters"])
         else:
             result = await db.execute(statement, execution["parameters"])
@@ -208,7 +289,8 @@ async def _through_rowform(db: Any, execution: dict[str, Any]) -> dict[str, Any]
 
 
 async def _both(url: str, execution: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    async with engine_at(url) as db:
+    options = {"schema_translate_map": MAP} if execution["schema"] == "engine" else {}
+    async with engine_at(url, execution_options=options) as db:
         return await _through_core(db, execution), await _through_rowform(db, execution)
 
 
@@ -231,8 +313,10 @@ def url(request):
 
 
 # `url` makes the table once and every example empties it, so sharing it is safe.
+# SQLAlchemy gives a multi-row VALUES no cache key, and rowform says so each time.
+@pytest.mark.filterwarnings("ignore::rowform.UncacheableStatementWarning")
 @settings(
-    max_examples=150,
+    max_examples=200,
     deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture],
 )

@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any, Generic, TypeVar
 
 from sqlalchemy import Select
+from sqlalchemy.engine.default import DefaultExecutionContext
 from sqlalchemy.engine.result import SimpleResultMetaData
 from sqlalchemy.sql import compiler
 
@@ -201,7 +202,7 @@ class CoreQuery(Generic[R]):
             params or None, extracted_parameters=literals, escape_names=False
         )
         if self._prefetch:
-            _fill_defaults(self._prefetch, values, (params or {}) if given is None else given)
+            _fill_defaults(self._compiled, self._prefetch, values, (params or {}) if given is None else given)
         return values
 
     def bind_many(
@@ -288,22 +289,26 @@ def _prefetch_defaults(compiled: Any) -> tuple[Any, ...]:
 class _DefaultContext:
     """What a context-sensitive default (`default=lambda ctx: ...`) may read."""
 
-    __slots__ = ("current_column", "current_parameters")
+    __slots__ = ("compiled", "current_column", "current_parameters")
 
-    def __init__(self, parameters: dict[str, Any]):
+    def __init__(self, compiled: Any, parameters: dict[str, Any]):
+        self.compiled = compiled
         self.current_parameters = parameters
         self.current_column: Any = None
 
-    def get_current_parameters(self, isolate_multiinsert_groups: bool = True) -> dict[str, Any]:
-        return self.current_parameters
+    # Core's own, which reads only the three attributes above: in a multi-row
+    # VALUES it hands each row's default that row's parameters.
+    get_current_parameters = DefaultExecutionContext.get_current_parameters
 
 
-def _fill_defaults(prefetch: tuple[Any, ...], values: dict[str, Any], given: dict[str, Any]) -> None:
+def _fill_defaults(
+    compiled: Any, prefetch: tuple[Any, ...], values: dict[str, Any], given: dict[str, Any]
+) -> None:
     """Fill each defaulted column the caller left out, as Core's execution context
     does. Compiled once without the caller's keys, an `insert(table)` lists every
     defaulted column, so a supplied value must win.
     """
-    context = _DefaultContext(values)
+    context = _DefaultContext(compiled, values)
     for column, key, (arg, is_scalar, is_callable, _sentinel) in prefetch:
         if key in given:
             continue

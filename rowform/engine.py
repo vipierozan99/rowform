@@ -150,7 +150,9 @@ class Engine:
         if name in options:
             return options[name]
         if isinstance(statement, CoreQuery):
-            return None
+            # A prepared query runs under the options of the statement it was
+            # compiled from, as that statement would.
+            statement = statement._compiled.statement
         return statement.get_execution_options().get(name)
 
     def _schema_map(self, statement: Any, options: Any) -> Any:
