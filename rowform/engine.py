@@ -132,7 +132,8 @@ class Engine:
     def prepare(self, statement: Any) -> CoreQuery[Any]: ...
 
     def prepare(self, statement: Any) -> Any:
-        """Compile a statement for this engine's dialect, once.
+        """Compile a statement for this engine's dialect, once. An INSERT/UPDATE
+        compiles again per parameter key set and for an executemany, as Core does.
 
         `fetch_all` does this for you and caches the result under SQLAlchemy's
         structural cache key; hoisting a `CoreQuery` only saves that lookup.
@@ -179,7 +180,8 @@ class Engine:
         `default=`/`onupdate=`, or the server's, rather than NULL. An executemany is
         compiled as one and kept apart from a single execute, also as Core does. The models the
         statement selects are part of the key because they decide the row shape and
-        `alias(of=...)` keeps them out of SQLAlchemy's.
+        `alias(of=...)` keeps them out of SQLAlchemy's. A prepared write gets the
+        same from the compiles it keeps itself (`CoreQuery._variant`).
         """
         if isinstance(statement, CoreQuery):
             # Another driver's paramstyle would fail as a cryptic driver error.
@@ -197,6 +199,11 @@ class Engine:
                     "is running under one; its SQL already names the schema, so the "
                     "map cannot apply. prepare() it on an engine whose execution "
                     "options carry the map, or pass the statement itself."
+                )
+            if statement._writes:
+                statement = statement._variant(
+                    _column_keys(statement._compiled.statement, params),
+                    isinstance(params, (list, tuple)),
                 )
             return statement, None, None, schema_map
         schema_map = self._schema_map(statement, options)
