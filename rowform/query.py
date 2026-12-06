@@ -186,9 +186,12 @@ class CoreQuery(Generic[R]):
             )
         return query
 
-    def _values(self, params: dict[str, Any] | None, extracted: Any) -> dict[str, Any]:
+    def _values(
+        self, params: dict[str, Any] | None, extracted: Any, given: Any = None
+    ) -> dict[str, Any]:
         """Every bind's value by name, before the bind processors: the caller's,
-        the statement's own literals, and the Python-side defaults."""
+        the statement's own literals, and the Python-side defaults. `given` holds
+        the keys whose values keep a default out, when not `params`' own."""
         literals, collected = None, self._collected
         if extracted is not None:
             literals, collected = extracted.bindparams, extracted.params
@@ -198,7 +201,7 @@ class CoreQuery(Generic[R]):
             params or None, extracted_parameters=literals, escape_names=False
         )
         if self._prefetch:
-            _fill_defaults(self._prefetch, values, params or {})
+            _fill_defaults(self._prefetch, values, (params or {}) if given is None else given)
         return values
 
     def bind_many(
@@ -220,7 +223,10 @@ class CoreQuery(Generic[R]):
                 "must stay atomic."
             )
         compiled = self._compiled
-        values = [self._values(each, extracted) for each in sets]
+        # Core compiles for the first set's keys, and a column that set leaves
+        # out gets its default in every set, a later set's value or not.
+        first = sets[0] if sets else None
+        values = [self._values(each, extracted, first) for each in sets]
         bound = [self._shape(each, compiled._bind_processors, self._keys) for each in values]
         sql = self.sql
         if self._translates:

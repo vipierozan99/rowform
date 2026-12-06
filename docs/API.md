@@ -202,7 +202,8 @@ or a callable, which may take a context offering `get_current_parameters()`. An
 `INSERT`/`UPDATE` executed with parameters is compiled for those parameters' keys
 (an executemany's first set), once per key set, so a column they omit is defaulted
 or left to its `server_default` rather than sent as NULL; a later set lacking a key
-the first had is an error, as in Core.
+the first had is an error, as in Core. A later set naming a column the first left
+out does not set it: the column keeps its default, also as in Core.
 
 A list of parameter sets is compiled as an executemany, as Core compiles one, and
 cached apart from the single execute: an `INSERT` for one set asks for its
