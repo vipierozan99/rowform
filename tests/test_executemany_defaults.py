@@ -73,6 +73,20 @@ class TestAKeyTheFirstSetCarries:
         assert await db.fetch_all(sa.select(T.c.size).order_by(T.c.id)) == [1, 2]
 
 
+@pytest.mark.parametrize("parameters", [None, {}, [{}]], ids=["none", "empty", "list-of-empty"])
+class TestNoParameters:
+    async def test_writes_the_defaults_as_in_core(self, db, parameters):
+        """Core compiles for no keys, not for every column: the row is the
+        defaults, where naming every column would demand a value for each."""
+        async with db.sa_engine.connect() as conn:
+            await conn.execute(sa.insert(T), parameters)
+            expected = [tuple(row) for row in await conn.execute(ROWS)]
+            await conn.rollback()
+        assert expected == [(None, 7, 8, None)]
+        await db.execute(sa.insert(T), parameters)
+        assert [tuple(row) for row in await db.execute(ROWS)] == expected
+
+
 class TestAQueryCompiledWithoutItsKeys:
     def test_keeps_a_value_given_to_bind(self):
         """`CoreQuery(insert(t))` lists every defaulted column, so `bind()` must

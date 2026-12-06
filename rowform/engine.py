@@ -998,9 +998,11 @@ def _column_keys(statement: Any, params: Any) -> tuple[str, ...] | None:
     """The sorted parameter keys an INSERT/UPDATE is compiled for, or None: a
     SELECT binds by name, so keying its cache on them would only fragment it.
     """
-    if not params or not (
-        getattr(statement, "is_insert", False) or getattr(statement, "is_update", False)
-    ):
+    if not (getattr(statement, "is_insert", False) or getattr(statement, "is_update", False)):
         return None
+    # No parameters is no keys, not "every column": Core then writes only what
+    # the statement names and the defaults.
+    if not params:
+        return ()
     first = params[0] if isinstance(params, (list, tuple)) else params
     return tuple(sorted(first))
