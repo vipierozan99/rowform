@@ -198,12 +198,15 @@ dict or a list of dicts (executemany), as `AsyncConnection.execute` takes it;
 
 Writes get their columns' Python-side defaults as through Core: a column the
 statement leaves out gets its `default=` (an `UPDATE` its `onupdate=`), a scalar
-or a callable, which may take a context offering `get_current_parameters()`. An
+or a callable, which may take a context offering `get_current_parameters()`; in a
+multi-row `values([...])` each row's default sees that row's parameters. An
 `INSERT`/`UPDATE` executed with parameters is compiled for those parameters' keys
 (an executemany's first set), once per key set, so a column they omit is defaulted
 or left to its `server_default` rather than sent as NULL; a later set lacking a key
 the first had is an error, as in Core. A later set naming a column the first left
-out does not set it: the column keeps its default, also as in Core.
+out does not set it: the column keeps its default, also as in Core. Executed with
+no parameters, a statement writes what it names itself and the defaults:
+`execute(insert(t))` inserts a row of defaults.
 
 A list of parameter sets is compiled as an executemany, as Core compiles one, and
 cached apart from the single execute: an `INSERT` for one set asks for its
@@ -282,7 +285,8 @@ per request is not a compile per request.
 `copy_in` follows the same map, on the engine and inside a scope.
 
 A `CoreQuery` from `engine.prepare()` is translated if that engine's own options
-carry a map. One prepared without a map and run in a scope that has one is a
+or the statement's carry a map; the statement's options keep applying wherever
+the prepared query runs, as they would to the statement. One prepared without a map and run in a scope that has one is a
 `ConfigurationError`: its SQL already names the schema.
 
 Inside either scope, `engine.fetch_*`, `engine.execute*` and `engine.copy_in`
