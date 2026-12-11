@@ -110,7 +110,9 @@ class Driver(ABC):
         return err
 
     @abstractmethod
-    async def fetch(self, conn: Any, sql: str, params: Any, describe: bool) -> tuple[Any, Any]:
+    async def fetch(
+        self, conn: Any, sql: str, params: Any, describe: bool
+    ) -> tuple[Any, Any]:
         """Run `sql` and return `(rows, description)`, for `type_codes`. `description`
         may be None unless `describe` is true; a driver whose server can change a
         column's type under a cached statement returns one every time.
@@ -478,10 +480,7 @@ class PsycopgDriver(Driver):
         if schema is not None:
             target = f"{preparer.quote_schema(schema)}.{target}"
         names = ", ".join(preparer.quote(name) for name in columns)
-        async with (
-            conn.cursor() as cursor,
-            cursor.copy(f"COPY {target} ({names}) FROM STDIN") as copy,
-        ):
+        async with conn.cursor() as cursor, cursor.copy(f"COPY {target} ({names}) FROM STDIN") as copy:
             for record in records:
                 await copy.write_row(record)
         return len(records)
