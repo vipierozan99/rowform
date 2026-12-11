@@ -357,3 +357,39 @@ class TestSqliteEnginesThatShareAPool:
                     assert len((await conn.execute(sa.select(Author))).all()) == 4
         finally:
             await parent.dispose()
+
+
+class TestTheConnectionSurface:
+    """What a scope passes through to the `AsyncConnection` under it."""
+
+    async def test_scalar_is_the_first_column_of_the_first_row(self, engine):
+        async with engine.connect() as conn:
+            assert await conn.scalar(sa.select(Author.name).order_by(Author.id)) == "ada"
+            assert await conn.scalar(sa.select(Author.name).where(Author.id == 99)) is None
+
+    async def test_begin_is_sqlalchemys_own_transaction(self, engine):
+        async with engine.connect() as conn, conn.begin():
+            await conn.execute(sa.insert(Author.__table__).values(id=9, name="i", active=True))
+        assert await engine.fetch_all(sa.select(Author.name).where(Author.id == 9)) == ["i"]
+
+    async def test_execution_options_reach_the_next_statement(self, engine):
+        """A schema map that points the default schema somewhere that does not exist
+        makes the next read fail: the option was read, not merely stored."""
+        async with engine.connect() as conn:
+            assert await conn.execution_options(schema_translate_map={None: "nowhere"}) is conn
+            with pytest.raises(sa.exc.DBAPIError):
+                await conn.fetch_all(sa.select(Author))
+
+    async def test_closing_an_owned_connection(self, engine):
+        async with engine.connect() as conn:
+            assert not conn.closed
+            await conn.close()
+            assert conn.closed
+        assert len(await engine.fetch_all(sa.select(Author))) == 4
+
+    async def test_repr_says_whose_it_is(self, engine):
+        async with engine.connect() as conn:
+            assert repr(conn) == "<Connection open>"
+            async with engine.sa_engine.connect() as their, engine.connect(bind=their) as bound:
+                assert repr(bound) == "<Connection bound>"
+

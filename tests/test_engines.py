@@ -153,6 +153,12 @@ class TestFetchAll:
         assert await engine.fetch_one(sa.select(sa.func.count()).select_from(Author)) == 4
         assert await engine.fetch_one(sa.select(Author.name).where(Author.id == 1)) == "ada"
 
+    async def test_a_write_without_returning_has_no_result_metadata(self, engine):
+        query = engine.prepare(sa.insert(Tag.__table__))
+        assert query.returns_rows is False
+        with pytest.raises(rf.PlanError, match="returns no rows"):
+            _ = query.result_metadata
+
     async def test_a_write_without_returning_is_refused(self, engine):
         with pytest.raises(ValueError, match="produces no rows"):
             await engine.fetch_all(sa.delete(Tag.__table__))
@@ -449,6 +455,17 @@ async def stamped(engine):
     await engine.drop_all(_STAMPED_METADATA)
 
 
+#: A key whose SQL default Core runs ahead of the INSERT, since without RETURNING
+#: there is no other way to learn it.
+PRE_EXECUTED = sa.Table(
+    "t_pre_executed",
+    sa.MetaData(),
+    sa.Column("id", sa.Integer, primary_key=True, default=sa.text("7")),
+    sa.Column("name", sa.String),
+    implicit_returning=False,
+)
+
+
 class TestColumnDefaults:
     """Python-side `default=`/`onupdate=` are filled at execute time by Core's
     execution context; rowform binds the compiled parameters itself, so it has to
@@ -505,6 +522,19 @@ class TestColumnDefaults:
         async with stamped.begin() as conn:
             (row,) = (await conn.execute(stmt, {"key": 1, "name": "b"})).all()
         assert (row.name, row.version) == ("b", 2)
+
+    async def test_a_default_only_the_database_can_run_is_refused(self, engine):
+        """Core runs `SELECT 7` first and binds the answer; rowform does not make a
+        round trip the caller did not write, so it says so instead of sending NULL."""
+        await engine.drop_all(PRE_EXECUTED.metadata)
+        await engine.create_all(PRE_EXECUTED.metadata)
+        try:
+            with pytest.raises(rf.UnsupportedError, match="cannot fill client-side"):
+                await engine.execute(sa.insert(PRE_EXECUTED).values(name="a"))
+            await engine.execute(sa.insert(PRE_EXECUTED).values(id=1, name="a"))
+            assert await engine.fetch_all(sa.select(PRE_EXECUTED.c.id)) == [1]
+        finally:
+            await engine.drop_all(PRE_EXECUTED.metadata)
 
     async def test_an_update_gets_its_onupdate(self, stamped):
         await stamped.execute(sa.insert(STAMPED).values(id=1, name="a"))

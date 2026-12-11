@@ -80,15 +80,15 @@ unnoticed.
 
 ## 6. Small untested refusals and pass-throughs
 
-- [ ] `query.py:321` — a default rowform cannot fill client-side.
-- [ ] `query.py:128` — result metadata of a statement that returns no rows.
-- [ ] `Connection.scalar`, `close`, `execution_options`, `closed`, `begin`,
+- [x] `query.py:321` — a default rowform cannot fill client-side.
+- [x] `query.py:128` — result metadata of a statement that returns no rows.
+- [x] `Connection.scalar`, `close`, `execution_options`, `closed`, `begin`,
       `__repr__` (`connection.py`).
-- [ ] Declaration errors: `__tablename__` with no `Mapped[]` fields, one
+- [x] Declaration errors: `__tablename__` with no `Mapped[]` fields, one
       `mapped_column()` in two class bodies, a non-FromClause `__table__`
       (`model.py:205, 386, 406`).
-- [ ] A stale prepared statement whose retry fails again (`engine.py:895`).
-- [ ] A driver error during `copy_in` (`engine.py:508`).
+- [x] A stale prepared statement whose retry fails again (`engine.py:895`).
+- [x] A driver error during `copy_in` (`engine.py:508`).
 
 ## 7. Search harder, measure test strength
 

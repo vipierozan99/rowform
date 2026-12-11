@@ -78,6 +78,28 @@ class TestAfterTheSchemaChanged:
         async with db.begin() as conn:
             assert await conn.fetch_all(READ) == [(1, 10)]
 
+    async def test_a_retry_that_fails_too_raises_its_own_error(self, retyped, monkeypatch):
+        """The table goes between the two round trips: the second error is the one
+        raised, with the statement, not the stale one that started the retry."""
+        db, migrate = retyped
+        await migrate()
+        real, trips = db.driver.fetch, []
+
+        async def fetch(conn, sql, bound, describe):
+            trips.append(sql)
+            if len(trips) == 2:
+                admin = create_async_engine(db.sa_engine.url)
+                async with admin.begin() as other:
+                    await other.exec_driver_sql("DROP TABLE t_retyped")
+                await admin.dispose()
+            return await real(conn, sql, bound, describe)
+
+        monkeypatch.setattr(db.driver, "fetch", fetch)
+        with pytest.raises(sa.exc.ProgrammingError, match="t_retyped") as raised:
+            await db.fetch_all(READ)
+        assert len(trips) == 2
+        assert raised.value.statement == trips[1]
+
 
 class _Counted:
     """Records, per round trip, the exception class `__exit__` saw (None for an answer)."""
