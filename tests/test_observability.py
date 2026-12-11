@@ -81,6 +81,22 @@ class TestObserver:
 
         assert len(seen) == 2
 
+    async def test_each_kind_of_statement_in_a_scope_reports_its_sql_and_time(self, engine):
+        seen: list[tuple[str, float, int | None]] = []
+        engine.observer = lambda *call: seen.append(call)
+
+        async with engine.begin() as conn:
+            await conn.execute(sa.update(Author.__table__).values(active=True))
+            await conn.execute_many(
+                sa.update(Author.__table__).where(Author.id == sa.bindparam("who")),
+                [{"who": 1, "active": False}],
+            )
+            await conn.exec_driver_sql("UPDATE t_authors SET active = false")
+
+        assert [sql.split()[0] for sql, *_ in seen] == ["UPDATE"] * 3
+        assert seen[2][0] == "UPDATE t_authors SET active = false"
+        assert all(0 <= seconds < 10 for _sql, seconds, *_ in seen)
+
     async def test_an_abandoned_stream_is_still_reported(self, engine):
         """`fetch_iter` reports once, at the end, with the total row count — and
         the line that did it sat after the loop, so a consumer that gave up half
@@ -320,6 +336,14 @@ class TestTheObserverIsToldWhatTheCacheDid:
             await conn.fetch_one(by_id(2))
             await conn.execute(by_id(3))
         assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
+
+    async def test_writes_inside_a_scope(self, engine, statuses):
+        sets = [{"id": 8301, "name": "a", "active": True}]
+        async with engine.begin() as conn:
+            for n in (8302, 8303):
+                await conn.execute(sa.insert(Author.__table__).values(id=n, name="a", active=True))
+            await conn.execute_many(sa.insert(Author.__table__), sets)
+        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT, CacheStats.CACHE_HIT]
 
     async def test_a_hoisted_query_was_never_looked_up(self, engine, statuses):
         await engine.fetch_all(engine.prepare(sa.select(Author)))

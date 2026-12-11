@@ -393,3 +393,83 @@ class TestTheConnectionSurface:
             async with engine.sa_engine.connect() as their, engine.connect(bind=their) as bound:
                 assert repr(bound) == "<Connection bound>"
 
+
+def _who(literal=None):
+    """A read whose answer depends on the value sent: a bind or a literal."""
+    match = sa.bindparam("who") if literal is None else literal
+    return sa.select(Author.name).where(Author.id == match)
+
+
+def _in_driver_style(engine, sql):
+    """`sql` with its one `?` in the driver's own placeholder style."""
+    mark = {"qmark": "?", "numeric_dollar": "$1"}.get(engine.dialect.paramstyle, "%s")
+    return sql.replace("?", mark)
+
+
+class TestTheScopeSendsThisStatementsValues:
+    """Each method on a scope sends the caller's bind values and the statement's own
+    literals, not those of the cached compile it shares a shape with."""
+
+    async def test_the_hot_track(self, engine):
+        async with engine.connect() as conn:
+            for who, name in [(1, "ada"), (2, "brian")]:
+                assert await conn.fetch_all(_who(), who=who) == [name]
+                assert await conn.fetch_all(_who(who)) == [name]
+                assert await conn.fetch_one(_who(), who=who) == name
+                assert [n async for n in conn.fetch_iter(_who(), who=who)] == [name]
+            assert await conn.fetch_one(_who(99)) is None
+
+    async def test_the_compatibility_track(self, engine):
+        async with engine.connect() as conn:
+            for who, name in [(1, "ada"), (2, "brian")]:
+                assert await conn.scalar(_who(), {"who": who}) == name
+                assert await conn.scalar(_who(), who=who) == name
+                assert (await conn.scalars(_who(), {"who": who})).all() == [name]
+                assert (await conn.scalars(_who(), who=who)).all() == [name]
+                assert (await conn.scalars(_who(who))).all() == [name]
+                assert await (await conn.stream(_who(), {"who": who})).all() == [(name,)]
+                assert await (await conn.stream(_who(), who=who)).all() == [(name,)]
+                assert await (await conn.stream(_who(who))).all() == [(name,)]
+                streamed = await conn.stream_scalars(_who(), {"who": who}, chunk=1)
+                assert await streamed.all() == [name]
+                assert await (await conn.stream_scalars(_who(), who=who)).all() == [name]
+
+    async def test_the_writes(self, engine):
+        rename = sa.update(Author.__table__).where(Author.id == sa.bindparam("who"))
+        async with engine.begin() as conn:
+            await conn.execute(rename.values(name="x"), {"who": 1})
+            await conn.execute(sa.update(Author.__table__).where(Author.id == 2).values(name="y"))
+            await conn.execute(sa.update(Author.__table__).where(Author.id == 3).values(name="z"))
+            await conn.execute_many(
+                sa.update(Author.__table__)
+                .where(Author.id == sa.bindparam("who"))
+                .values(active=sa.bindparam("on")),
+                [{"who": 1, "on": False}, {"who": 4, "on": False}],
+            )
+            for name, who in [("p", 2), ("q", 3)]:
+                await conn.execute_many(
+                    sa.update(Author.__table__)
+                    .where(Author.id == sa.bindparam("who"))
+                    .values(name=name),
+                    [{"who": who}],
+                )
+        assert await engine.fetch_all(
+            sa.select(Author.name, Author.active).order_by(Author.id)
+        ) == [("x", False), ("p", True), ("q", False), ("dan", False)]
+
+    async def test_driver_sql_takes_the_drivers_parameters(self, engine):
+        async with engine.begin() as conn:
+            result = await conn.exec_driver_sql(
+                _in_driver_style(engine, "UPDATE t_authors SET name = 'x' WHERE id = ?"), (1,)
+            )
+            assert result.rowcount == 1
+        assert await engine.fetch_all(sa.select(Author.name).where(Author.id == 1)) == ["x"]
+
+    async def test_a_driver_sql_error_names_its_statement_and_parameters(self, engine):
+        sql = _in_driver_style(engine, "SELECT no_such_column FROM t_authors WHERE id = ?")
+        with pytest.raises(sa.exc.DBAPIError) as caught:
+            async with engine.connect() as conn:
+                await conn.exec_driver_sql(sql, (1,))
+        assert caught.value.statement == sql
+        assert caught.value.params == (1,)
+        assert caught.value.orig is not None
