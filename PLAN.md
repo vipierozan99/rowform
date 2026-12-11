@@ -76,10 +76,12 @@ unnoticed.
 
 `test_bind.py` checks hand-picked sequences. Goal 2 is a claim about any sequence.
 
-- [ ] A Hypothesis state machine over one `AsyncSession` (and one
+- [x] A Hypothesis state machine over one `AsyncSession` (and one
       `AsyncConnection`): Core writes, rowform writes, reads through both,
       savepoints, rollbacks, commit. After every step both see the rows a plain
       model predicts.
+- [x] Checked it bites: with `bind=` ignored, it fails on the first read.
+      200 sequences of 50 steps per driver found nothing.
 
 ## 5. Cancellation at random points
 
