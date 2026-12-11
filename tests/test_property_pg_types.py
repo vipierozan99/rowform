@@ -40,7 +40,9 @@ class Shade(enum.Enum):
 
 
 class Lowered(sa.types.TypeDecorator):
-    """Processing on both sides, so a skipped processor shows as a case change."""
+    """Processing on both sides, each visible: a skipped bind processor stores the
+    original case, and a skipped result processor reads back without the brackets.
+    The result side must not undo the bind side, or the write oracle cannot tell."""
 
     impl = sa.String
     cache_ok = True
@@ -49,7 +51,7 @@ class Lowered(sa.types.TypeDecorator):
         return None if value is None else value.lower()
 
     def process_result_value(self, value, dialect):
-        return None if value is None else value.upper()
+        return None if value is None else f"<{value}>"
 
 
 class Base(rf.Base):
