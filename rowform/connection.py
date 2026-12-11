@@ -220,7 +220,7 @@ class Connection:
             if wanted < 1:
                 raise ConfigurationError(f"chunk must be at least 1, got {wanted}")
             try:
-                async for part in result.partitions(wanted):
+                async for part in _partitions(run, result, wanted):
                     total += len(part)
                     yield shape.hydrate(part)
             finally:
@@ -390,12 +390,12 @@ class Connection:
 class _Run:
     """One rowform statement going through Core, as its cursor events see it."""
 
-    __slots__ = ("around", "engine", "seconds", "sql", "start")
+    __slots__ = ("around", "engine", "start", "statements")
 
     def __init__(self, engine: Any):
         self.engine = engine
-        self.sql: str | None = None
-        self.seconds = 0.0
+        #: `[sql, seconds]` per statement Core sent for this execute.
+        self.statements: list[list[Any]] = []
         self.start = 0.0
         self.around: Any = None
 
@@ -404,3 +404,18 @@ class _Run:
 _RUNNING: contextvars.ContextVar[_Run | None] = contextvars.ContextVar(
     "rowform_running", default=None
 )
+
+
+async def _partitions(run: _Run, result: Any, size: int) -> AsyncIterator[list[Any]]:
+    """`result.partitions(size)`, each fetch marked as this statement's, so the
+    engine's error hook can tell a cancelled fetch is rowform's."""
+    parts = result.partitions(size)
+    while True:
+        token = _RUNNING.set(run)
+        try:
+            part = await anext(parts)
+        except StopAsyncIteration:
+            return
+        finally:
+            _RUNNING.reset(token)
+        yield part
