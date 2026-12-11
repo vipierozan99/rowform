@@ -95,11 +95,9 @@ class TestVisibility:
     async def test_invisible_to_other_connections_until_commit(self, engine):
         async with engine.begin() as tx:
             await tx.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
-            async with engine._connection() as conn:
-                rows, _ = await engine.driver.fetch(
-                    conn, "SELECT count(*) FROM t_authors", (), False
-                )
-                assert rows[0][0] == 4
+            async with engine.sa_engine.connect() as other:
+                count = await other.exec_driver_sql("SELECT count(*) FROM t_authors")
+                assert count.scalar() == 4
 
 
 class TestReadsInsideScopes:
@@ -120,13 +118,13 @@ class TestReadsInsideScopes:
             assert (await conn.fetch_one(sa.select(Author).order_by(Author.id))).name == "ada"
             assert await conn.fetch_one(count_authors()) == 4
 
-    async def test_the_engine_and_the_scope_share_compiled_queries(self, engine):
+    async def test_the_engine_and_the_scope_share_plans(self, engine):
         statement = sa.select(Author).order_by(Author.id)
         await engine.fetch_all(statement)
-        compiled = dict(engine._queries)
+        planned = engine.cached_statements
         async with engine.begin() as conn:
             await conn.fetch_all(statement)
-        assert engine._queries == compiled, "the scope recompiled the statement"
+        assert engine.cached_statements == planned, "the scope planned the statement again"
 
     async def test_a_raw_string_runs_on_the_pinned_connection(self, engine):
         async with engine.begin() as conn:
@@ -305,7 +303,8 @@ class TestSqliteBeginCost:
             await conn.fetch_all(sa.select(Author))
 
         select = next(i for i, hop in enumerate(hops) if "SELECT" in hop)
-        assert hops[:select] == ["execute BEGIN"], hops
+        # `cursor` is the SELECT's own, through Core's adapter.
+        assert hops[:select] == ["execute BEGIN", "cursor"], hops
 
     async def test_wrapping_one_engine_twice_still_sends_one_begin(self, sqlite_engine, monkeypatch):
         """A second registration would send `BEGIN` twice, which pysqlite rejects."""

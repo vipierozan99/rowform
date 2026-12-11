@@ -7,7 +7,8 @@ between two chunks of a stream, on the way into a transaction.
 
 So the workload is generated (reads, streams, one-shot writes, executemanys,
 `begin()` scopes, `connect()` scopes that commit or not) and so is the point:
-the k-th call into the driver cancels its own task, just before or just after
+the k-th call into the driver (a statement, a stream's next chunk, sqlite's
+`BEGIN`) cancels its own task, just before or just after
 doing its work. The point is deterministic, so a failure shrinks and replays.
 
 Afterwards, whatever the point: every connection is back in the pool, the next
@@ -18,7 +19,6 @@ left, plus the cancelled one entirely or not at all.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from typing import Any
 
 import pytest
@@ -26,7 +26,12 @@ import sqlalchemy as sa
 from conftest import engine_at, examples, pg_url, sqlite_url
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.util import await_only
+
+import rowform.connection
+import rowform.engine
 
 T = sa.Table(
     "t_cancel_prop",
@@ -36,7 +41,6 @@ T = sa.Table(
 )
 READ = sa.select(T.c.id, T.c.n).order_by(T.c.id)
 SEEDED = {1: 10, 2: 20, 3: 30}
-DRIVER_CALLS = ("fetch", "execute", "execute_many", "enter_transaction")
 
 
 @st.composite
@@ -91,11 +95,12 @@ async def _perform(db: Any, op: tuple[Any, ...]) -> None:
                 await conn.commit()
 
 
-def _arm(db: Any, at: int, after: bool) -> list[int]:
-    """Make the `at`-th driver call cancel the task making it. Returns the call log;
-    appending to it past `at` disarms it."""
+def _arm(db: Any, at: int, after: bool) -> tuple[list[int], Any]:
+    """Make the `at`-th call into the driver cancel the task making it: a statement,
+    as Core's cursor events see it, a stream's next chunk, or sqlite's `BEGIN`.
+    Returns the call log, which appending to past `at` disarms, and the undo.
+    """
     calls: list[int] = []
-    driver = db.driver
 
     async def cancel_here() -> None:
         current = asyncio.current_task()
@@ -103,39 +108,44 @@ def _arm(db: Any, at: int, after: bool) -> list[int]:
         current.cancel()
         await asyncio.sleep(0)
 
-    def wrap(name: str) -> None:
-        real = getattr(driver, name)
+    def count(when_after: bool) -> None:
+        if when_after == after:
+            calls.append(len(calls) + 1)
+            if len(calls) == at:
+                await_only(cancel_here())
 
-        async def call(*args: Any, **kwargs: Any) -> Any:
+    def before(*_args: Any) -> None:
+        count(False)
+
+    def after_(*_args: Any) -> None:
+        count(True)
+
+    sync = db.sa_engine.sync_engine
+    hooks = [("before_cursor_execute", before), ("after_cursor_execute", after_)]
+    if db.dialect.driver == "aiosqlite":
+        hooks.append(("begin", after_ if after else before))
+    for name, fn in hooks:
+        event.listen(sync, name, fn)
+    real = rowform.connection._partitions
+
+    async def partitions(*args: Any) -> Any:
+        async for chunk in real(*args):
             calls.append(len(calls) + 1)
             hit = len(calls) == at
             if hit and not after:
                 await cancel_here()
-            result = await real(*args, **kwargs)
+            yield chunk
             if hit and after:
                 await cancel_here()
-            return result
 
-        setattr(driver, name, call)
+    rowform.engine._partitions = rowform.connection._partitions = partitions
 
-    for name in DRIVER_CALLS:
-        wrap(name)
-    real_stream = driver.stream
+    def undo() -> None:
+        for name, fn in hooks:
+            event.remove(sync, name, fn)
+        rowform.engine._partitions = rowform.connection._partitions = real
 
-    async def stream(*args: Any, **kwargs: Any) -> Any:
-        # Closed here, as rowform closes the generator it holds: this one.
-        async with contextlib.aclosing(real_stream(*args, **kwargs)) as chunks:
-            async for chunk in chunks:
-                calls.append(len(calls) + 1)
-                hit = len(calls) == at
-                if hit and not after:
-                    await cancel_here()
-                yield chunk
-                if hit and after:
-                    await cancel_here()
-
-    driver.stream = stream
-    return calls
+    return calls, undo
 
 
 async def _driver_idle(db: Any) -> bool:
@@ -157,7 +167,7 @@ async def _scenario(url: str, ops: list[tuple[Any, ...]], at: int, after: bool) 
             await conn.execute(sa.insert(T), [{"id": i, "n": n} for i, n in SEEDED.items()])
 
         started: list[int] = []
-        calls = _arm(db, at, after)
+        calls, undo = _arm(db, at, after)
 
         async def workload() -> None:
             for index, op in enumerate(ops):
@@ -165,9 +175,11 @@ async def _scenario(url: str, ops: list[tuple[Any, ...]], at: int, after: bool) 
                 await _perform(db, op)
 
         task = asyncio.create_task(workload())
-        await asyncio.wait([task])
+        try:
+            await asyncio.wait([task])
+        finally:
+            undo()
         reached = len(calls)
-        calls.extend([0] * at)  # disarmed: the checks below run uncancelled
         cancelled = task.cancelled()
         if not cancelled:
             task.result()  # anything else is a failure of its own

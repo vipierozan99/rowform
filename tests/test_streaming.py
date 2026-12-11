@@ -13,8 +13,6 @@ row for row and type for type, is broken however elegantly it chunks.
 
 from __future__ import annotations
 
-from contextlib import aclosing
-
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Book, Wide, engine_at, pg_url, seed, sqlite_db
@@ -127,18 +125,20 @@ class TestChunking:
         )
 
     async def test_it_really_arrives_in_chunks(self, engine, monkeypatch):
-        """Otherwise this is `fetch_all` with extra steps. One yield of the driver
-        hook is one server fetch, so N rows at chunk=1 must be N yields."""
-        original = type(engine.driver).stream
+        """Otherwise this is `fetch_all` with extra steps. One partition of Core's
+        stream is one fetch, so N rows at chunk=1 must be N partitions."""
+        import rowform.engine
+
+        original = rowform.engine._partitions
         yields = 0
 
-        async def counting(self, conn, sql, params, chunk, query):
+        async def counting(*args):
             nonlocal yields
-            async for item in original(self, conn, sql, params, chunk, query):
+            async for item in original(*args):
                 yields += 1
                 yield item
 
-        monkeypatch.setattr(type(engine.driver), "stream", counting)
+        monkeypatch.setattr(rowform.engine, "_partitions", counting)
         rows = await collect(engine.fetch_iter(sa.select(Author.id), chunk=1))
         assert len(rows) > 1
         assert yields == len(rows)
@@ -161,22 +161,20 @@ class TestConnectionHandling:
             break
         assert await engine.fetch_all(sa.select(Author))
 
-    async def test_closing_the_iterator_closes_the_driver_cursor_first(self, engine, monkeypatch):
+    async def test_closing_the_iterator_closes_the_cursor_first(self, engine, monkeypatch):
         """`async for` does not close an inner generator, so without this the
         cursor lingered until GC, after its connection was released: on sqlite it
         kept the file's lock past the scope."""
-        driver_stream = engine.driver.stream
+        from sqlalchemy.ext.asyncio import AsyncResult
+
+        original = AsyncResult.close
         closed = []
 
-        async def spy(*args):
-            try:
-                async with aclosing(driver_stream(*args)) as inner:
-                    async for batch in inner:
-                        yield batch
-            finally:
-                closed.append(True)
+        async def spy(self):
+            closed.append(True)
+            await original(self)
 
-        monkeypatch.setattr(engine.driver, "stream", spy)
+        monkeypatch.setattr(AsyncResult, "close", spy)
         async with engine.connect() as conn:
             rows = conn.fetch_iter(sa.select(Author), chunk=1)
             async for _ in rows:
@@ -230,10 +228,8 @@ class TestStatementsItRefuses:
         streamed = await collect(streamable_engine.fetch_iter(statement, chunk=1))
         assert [a.name for a in streamed] == ["barbara"]
 
-    async def test_psycopg_refuses_returning_with_a_reason(self, pg_dsn):
-        """Postgres cannot DECLARE a cursor for a write, so this fails as an
-        `UnsupportedError` naming the alternative rather than as a syntax error
-        from the server."""
+    async def test_psycopg_refuses_returning_as_core_does(self, pg_dsn):
+        """Postgres cannot DECLARE a cursor for a write; the server says so."""
         async with engine_at(pg_url(pg_dsn, "psycopg")) as db:
             await seed(db)
             statement = (
@@ -241,7 +237,7 @@ class TestStatementsItRefuses:
                 .values(id=8300, name="edsger", active=True)
                 .returning(Author.__table__)
             )
-            with pytest.raises(rowform.UnsupportedError, match="only DECLARE one for a SELECT"):
+            with pytest.raises(sa.exc.ProgrammingError, match="DECLARE"):
                 await collect(db.fetch_iter(statement))
 
     async def test_psycopg_streams_nested_on_one_connection(self, pg_dsn):

@@ -203,7 +203,10 @@ class TestNoResultSet:
             result = await conn.execute(
                 sa.insert(Author.__table__).values(id=80, name="p", active=True)
             )
-        assert result.rowcount == 1
+            core = await conn.sa_connection.execute(
+                sa.insert(Author.__table__).values(id=82, name="r", active=True)
+            )
+        assert result.rowcount == core.rowcount  # psycopg: -1, as Core
         assert result.returns_rows is False
 
     async def test_reading_it_raises_rather_than_returning_empty(self, engine):

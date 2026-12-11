@@ -97,13 +97,11 @@ class TestAScopesMap:
             async with plain.connect(bind=sa_conn) as conn:
                 assert await conn.fetch_all(ALL) == [(1, "a"), (2, "b")]
 
-    async def test_a_query_hoisted_without_the_map_is_refused(self, plain):
-        """It was compiled with the schema written in, so it cannot be translated;
-        running it would read the model's schema and say nothing."""
+    async def test_a_query_hoisted_without_the_map_takes_the_scopes(self, plain):
+        """It runs as its statement, which Core translates where it runs."""
         hoisted = plain.prepare(ALL)
         async with plain.begin(schema_translate_map=HOME) as conn:
-            with pytest.raises(rf.ConfigurationError, match="schema_translate_map"):
-                await conn.fetch_all(hoisted)
+            assert await conn.fetch_all(hoisted) == [(1, "a"), (2, "b")]
 
 
 class TestAStatementsMap:

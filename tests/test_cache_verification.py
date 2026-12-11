@@ -19,7 +19,6 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.sql.expression import ColumnClause
 
 import rowform as rf
-from rowform.query import CoreQuery
 from rowform.verify import verify
 
 
@@ -235,10 +234,10 @@ class TestHowItReports:
         declared_sub = sa.select(Author).subquery("s")
         rf.alias(Author, of=declared_sub)
         declared = sa.select(declared_sub)
-        cached, fresh = CoreQuery(undeclared, dialect), CoreQuery(declared, dialect)
-        assert cached.sql == fresh.sql
+        held = undeclared.compile(dialect=dialect)
+        assert held.string == declared.compile(dialect=dialect).string
         with pytest.raises(rf.CacheMismatchError, match="cached rows"):
-            verify(cached, fresh, declared._generate_cache_key())
+            verify(held, rf.plan(undeclared, held), declared)
 
         class Writer(Base):
             __table__ = sa.select(Author).subquery("s")
@@ -246,10 +245,10 @@ class TestHowItReports:
             name: Mapped[str]
             active: Mapped[bool]
 
-        other = CoreQuery(sa.select(Writer), dialect)
-        assert other.sql == fresh.sql
+        writers = sa.select(Writer)
+        held = writers.compile(dialect=dialect)
         with pytest.raises(rf.CacheMismatchError, match="cached rows are <Plan Writer \\(unwrapped\\)>"):
-            verify(other, fresh, declared._generate_cache_key())
+            verify(held, rf.plan(writers, held), declared)
 
 
 class TestWhatItLeavesAlone:
