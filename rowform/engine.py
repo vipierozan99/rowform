@@ -10,7 +10,6 @@ disposes the engine.
 from __future__ import annotations
 
 import asyncio
-import logging
 import sys
 import warnings
 import weakref
@@ -40,26 +39,19 @@ from .query import CoreQuery, _one_row, _require_rows, _statement
 from .result import keys_for
 from .verify import verify
 
-_LOG = logging.getLogger("rowform")
-
-
 #: Called after every statement with the SQL, the round-trip seconds, the row
-#: count (`None` for a statement that returns none), and what the statement cache
-#: did, in SQLAlchemy's `CacheStats` (`None` where nothing was looked up: a hoisted
-#: `CoreQuery`, a raw string, a COPY).
+#: count (`None` for a statement that returns none, or for each of several statements
+#: one execute sent), and what Core's statement cache did, in its `CacheStats`
+#: (`None` for a COPY).
 Observer = Callable[[str, float, "int | None", "CacheStats | None"], None]
 
-#: Called with the SQL of every driver round trip; the context manager it returns is
-#: entered before the statement goes out and exited when the driver answers or
-#: raises (a stream: once per chunk). For a tracing span; never held across a yield.
+#: Called with the SQL of every statement Core sends; the context manager it returns
+#: is entered before the cursor executes and exited when it returns or raises. For a
+#: tracing span; never held across a yield.
 Around = Callable[[str], AbstractContextManager[Any]]
 
 _NO_AROUND = nullcontext()
 
-
-#: Compiled statements kept (LRU). SQLAlchemy's `compiled_cache` default, for the
-#: same reason: statements built per request would otherwise accumulate forever.
-DEFAULT_CACHE_SIZE = 500
 
 # One type variable per selected entity: `Select` is parameterised by a tuple.
 R = TypeVar("R")
@@ -77,13 +69,8 @@ class Engine:
         *,
         observer: Observer | None = None,
         around: Around | None = None,
-        cache_size: int | None = DEFAULT_CACHE_SIZE,
         verify_cache: bool = False,
     ):
-        if cache_size is not None and cache_size < 1:
-            raise ConfigurationError(
-                f"cache_size must be at least 1, or None for no limit; got {cache_size}"
-            )
         if not isinstance(engine, AsyncEngine):
             raise ConfigurationError(
                 f"rf.Engine wraps a SQLAlchemy AsyncEngine, got {type(engine).__name__}. "
@@ -99,10 +86,10 @@ class Engine:
         self.observer = observer
         #: Reassignable like `observer`; see `Around`.
         self.around = around
-        self._cache_size = cache_size
         #: For a test suite: every cache hit is compared with a fresh compile of
         #: the statement that hit (`verify.py`).
         self._verify = verify_cache
+        # Keyed by Core's compiled statement, so a shape goes when Core evicts it.
         self._plans: weakref.WeakKeyDictionary[Any, dict[Any, _Shape]] = weakref.WeakKeyDictionary()
         sync = engine.sync_engine
         event.listen(sync, "before_cursor_execute", self._before)
@@ -137,31 +124,12 @@ class Engine:
     def prepare(self, statement: Any) -> CoreQuery[Any]: ...
 
     def prepare(self, statement: Any) -> Any:
-        """Compile a statement for this engine's dialect, once. An INSERT/UPDATE
-        compiles again per parameter key set and for an executemany, as Core does.
-
-        `fetch_all` does this for you and caches the result under SQLAlchemy's
-        structural cache key; hoisting a `CoreQuery` only saves that lookup.
+        """`statement` compiled for this engine's dialect, typed by the rows it
+        hydrates into. It runs as the statement itself would, through Core's cache;
+        what preparing adds is `.sql`, `.entities`, and no `UncacheableStatementWarning`
+        for a statement meant to compile per call.
         """
-        return CoreQuery(statement, self.dialect, None, self._schema_map(statement, None))
-
-    def _option(self, name: str, statement: Any, options: Any) -> Any:
-        """The execution option in force for `statement`, from the options of the
-        connection running it (`options`; the engine's when None) and then the
-        statement's own, in Core's order of precedence.
-        """
-        if options is None:
-            options = self.sa_engine.sync_engine.get_execution_options()
-        if name in options:
-            return options[name]
-        if isinstance(statement, CoreQuery):
-            # A prepared query runs under the options of the statement it was
-            # compiled from, as that statement would.
-            statement = statement._compiled.statement
-        return statement.get_execution_options().get(name)
-
-    def _schema_map(self, statement: Any, options: Any) -> Any:
-        return self._option("schema_translate_map", statement, options)
+        return CoreQuery(statement, self.dialect)
 
     @property
     def cached_statements(self) -> int:
@@ -267,7 +235,9 @@ class Engine:
     async def _stream_rows(
         self, sa_conn: AsyncConnection, statement: Any, params: dict[str, Any], chunk: int
     ) -> AsyncGenerator[Any, None]:
-        result, run = await self._execute(sa_conn, statement, params or None, stream=chunk)
+        result, run, statement = await self._execute(
+            sa_conn, statement, params or None, stream=chunk
+        )
         shape = self._shape(statement, result)
         total = 0
         try:
@@ -310,7 +280,7 @@ class Engine:
         row, narrow the statement with `with_only_columns` instead.
         """
         self._reject_if_in_transaction("fetch_one")
-        statement = _require_rows(_one_row(_statement(statement)))
+        statement = _require_rows(_one_row(statement))
         async with self._oneshot(statement) as sa_conn:
             rows = await self._fetch(sa_conn, statement, params)
         return rows[0] if rows else None
@@ -326,8 +296,9 @@ class Engine:
 
     async def _execute_scoped(self, statement: Any, parameters: Any, params: dict[str, Any]) -> Any:
         """`execute()` past the in-transaction guard, so `scalar()`/`scalars()` share it."""
-        statement = _statement(statement)
-        commit = isinstance(parameters, (list, tuple)) or not getattr(statement, "is_select", False)
+        commit = isinstance(parameters, (list, tuple)) or not getattr(
+            _statement(statement), "is_select", False
+        )
         async with self._scope(commit=commit) as conn:
             return await conn.execute(statement, parameters, **params)
 
@@ -400,7 +371,7 @@ class Engine:
                     conn, table, schema, [c.name for c in selected], records
                 )
             except self.driver.errors as err:
-                raise self._wrap(err, conn, label, None)
+                raise self._wrap(err, label)
         if observer is not None:
             observer(label, perf_counter() - start, copied, None)
         return copied
@@ -427,10 +398,8 @@ class Engine:
         second is SQLAlchemy's adapter, which `driver.native()` turns into what the
         driver runs on.
 
-        `commit=True` is load-bearing: a one-shot write run on the driver connection
-        sits in the driver's own implicit transaction (pysqlite, psycopg) and the pool's
-        rollback on release silently discards it. Also handles cancellation and
-        disconnect (`_is_disconnect`).
+        `commit=True` commits on exit, for a one-shot write. Also invalidates a
+        connection a COPY found dead (`_is_disconnect`).
         """
         cm = self.sa_engine.begin() if commit else self.sa_engine.connect()
         async with cm as conn:
@@ -446,9 +415,9 @@ class Engine:
     def _is_disconnect(self, err: Exception, dbapi_connection: Any) -> bool:
         """Ask the dialect whether `err` means the connection is dead.
 
-        rowform runs statements on the driver connection, so SQLAlchemy never sees the
-        exception and never runs this itself; without it a dead connection goes back
-        into the pool. A wrapped error is asked about by its `orig`, and marked
+        COPY runs on the driver connection, so SQLAlchemy never sees its exception
+        and never runs this itself; without it a dead connection goes back into the
+        pool. A wrapped error is asked about by its `orig`, and marked
         `connection_invalidated` as SQLAlchemy marks it.
         """
         orig = getattr(err, "orig", err)
@@ -457,28 +426,21 @@ class Engine:
             err.connection_invalidated = True
         return dead
 
-    def _wrap(
-        self, err: Exception, conn: Any, sql: str | None, params: Any, *, multi: bool = False
-    ) -> Exception:
-        """`err`, a driver error, as the `sa.exc.DBAPIError` subclass SQLAlchemy's
-        `Connection` would have raised, so `except sa.exc.IntegrityError` keeps working.
-        Its `orig` is the DBAPI exception and its cause the same, as in SQLAlchemy.
-
-        A statement the schema changed under also invalidates what was prepared
-        before (`Driver.invalidate`), as Core's execution context does for its own.
+    def _wrap(self, err: Exception, sql: str | None) -> Exception:
+        """`err`, a COPY or pipeline error from the driver, as the `sa.exc.DBAPIError`
+        subclass SQLAlchemy's `Connection` would have raised, so `except
+        sa.exc.IntegrityError` keeps working. Its `orig` is the DBAPI exception and its
+        cause the same, as in SQLAlchemy.
         """
-        if self.driver.is_stale(err):
-            self.driver.invalidate(conn)
         dbapi = self.dialect.loaded_dbapi
         translated = self.driver.translate(err)
         wrapped = DBAPIError.instance(
             sql,
-            params,
+            None,
             translated,
             dbapi.Error,
             hide_parameters=self.sa_engine.sync_engine.hide_parameters,
             dialect=self.dialect,
-            ismulti=multi,
         )
         wrapped.__cause__ = translated
         return wrapped
@@ -628,9 +590,12 @@ class Engine:
     # --- shared plumbing ----------------------------------------------------
 
     async def _execute(
-        self, sa_conn: AsyncConnection, statement: Any, parameters: Any, *, stream: int = 0
-    ) -> tuple[Any, _Run]:
-        """Run `statement` through Core: `stream` is the `yield_per` of a stream."""
+        self, sa_conn: AsyncConnection, query: Any, parameters: Any, *, stream: int = 0
+    ) -> tuple[Any, _Run, Any]:
+        """Run `query` through Core, a prepared one as its statement: `stream` is the
+        `yield_per` of a stream. Returns the statement that ran.
+        """
+        statement = _statement(query)
         run = _Run(self)
         token = _RUNNING.set(run)
         try:
@@ -642,17 +607,17 @@ class Engine:
                 result = await sa_conn.execute(statement, parameters)
         finally:
             _RUNNING.reset(token)
-        if _context(result).cache_hit is CacheStats.NO_CACHE_KEY:
+        if _context(result).cache_hit is CacheStats.NO_CACHE_KEY and statement is query:
             warnings.warn(
                 f"SQLAlchemy gave this statement no cache key, so it is compiled on "
                 f"every call: {run.statements[-1][0] if run.statements else statement}",
                 UncacheableStatementWarning,
                 stacklevel=_frames_to_caller(),
             )
-        return result, run
+        return result, run, statement
 
     async def _fetch(self, sa_conn: AsyncConnection, statement: Any, params: Any) -> list[Any]:
-        result, run = await self._execute(sa_conn, statement, params or None)
+        result, run, statement = await self._execute(sa_conn, statement, params or None)
         shape = self._shape(statement, result)
         rows = result.all()
         self._observe(run, len(rows), result)
