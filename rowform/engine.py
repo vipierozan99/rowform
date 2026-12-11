@@ -80,13 +80,10 @@ class Engine:
         self.sa_engine = engine
         self.driver: Driver = driver_for(engine.dialect)
         self.driver.configure(engine)
-        # A one-shot SELECT fetched whole is one statement, so it runs in autocommit:
-        # no BEGIN and no ROLLBACK around it. Not where the caller chose an isolation
-        # level (`_on_connect_isolation_level`, SQLAlchemy-private): theirs applies.
-        chosen = engine.get_execution_options().get("isolation_level") or getattr(
-            engine.dialect, "_on_connect_isolation_level", None
-        )
-        self._reads = engine if chosen else engine.execution_options(**self.driver.autocommit)
+        # A one-shot SELECT fetched whole is one statement, so where the driver allows
+        # it, it runs with no BEGIN and no ROLLBACK around it.
+        autocommit = self.driver.autocommit
+        self._reads = engine.execution_options(**autocommit) if autocommit else engine
         #: Reassignable at any time; `None` disables it. Exceptions it raises are
         #: not caught — it runs on the caller's path.
         self.observer = observer
@@ -456,15 +453,13 @@ class Engine:
         self, statement: Any, *, stream: bool = False
     ) -> AsyncIterator[AsyncConnection]:
         """A one-shot's own scope: committed unless the statement is a SELECT. A
-        SELECT fetched whole runs in autocommit (`_reads`); a stream keeps its
-        transaction, which a server-side cursor needs.
+        SELECT fetched whole runs on `_reads`; a stream keeps its transaction, which a
+        server-side cursor needs.
         """
         engine = self.sa_engine
         if not getattr(statement, "is_select", False):
             cm = engine.begin()
-        elif stream or engine.sync_engine.pool.dispatch.checkout:
-            # A `checkout` listener may have opened a transaction, where psycopg
-            # refuses to change autocommit: the read runs inside it.
+        elif stream:
             cm = engine.connect()
         else:
             cm = self._reads.connect()

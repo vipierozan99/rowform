@@ -13,7 +13,7 @@ The rules every cell is built on:
   the positional dict builders, which are cheaper — a floor must do strictly less.
 * **Every read is inside `BEGIN`…`COMMIT`**, because that is what the application
   code being compared against looks like. The one exception is `rowform (one-shot)`,
-  which prices `Engine.fetch_all()` on its own.
+  which prices `Engine.fetch_all()` on its own: on sqlite it sends no `BEGIN`.
 * **Floors send the transaction the contenders send on that backend.** On postgres
   that is a real `BEGIN`/`COMMIT` on the driver connection. On sqlite rowform sends a
   literal `BEGIN` (pysqlite's savepoints are broken without one — `SqliteDriver`),
@@ -312,11 +312,11 @@ async def flat_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardown]
     "rowform (one-shot)",
     backend="sqlite",
     shape="flat",
-    description="`Engine.fetch_all()` off the engine: a direct pool checkout, no scope.",
+    description="`Engine.fetch_all()` off the engine: no scope, and on sqlite no BEGIN.",
 )
 async def flat_rowform_oneshot(init: ContenderInit) -> tuple[Target, Teardown]:
-    """The API's single-read form. It skips the transaction every other row
-    pays for, so it is priced on its own rather than compared as an equal."""
+    """The API's single-read form. On sqlite it skips the transaction every other
+    row pays for, so it is priced on its own rather than compared as an equal."""
     sa_engine = create_async_engine(_sa_dsn(init.handle), **POOL)
     engine = rf.Engine(sa_engine)
     stmt = flat_stmt(init.limit)
@@ -668,11 +668,11 @@ async def pg_flat_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardo
     "rowform (one-shot)",
     backend="postgres",
     shape="flat",
-    description="`Engine.fetch_all()` off the engine: a direct pool checkout, no BEGIN/COMMIT.",
+    description="`Engine.fetch_all()` off the engine: Core's transaction, ended by the pool.",
 )
 async def pg_flat_rowform_oneshot(init: ContenderInit) -> tuple[Target, Teardown]:
-    """See the sqlite twin. Worth more here: the transaction it skips is two
-    real round trips rather than two worker-thread hops."""
+    """The API's single-read form, which on postgres runs in Core's transaction and
+    ends with the pool's ROLLBACK on return rather than a COMMIT."""
     sa_engine = create_async_engine(_sa_dsn_pg(init.handle), **POOL)
     engine = rf.Engine(sa_engine)
     stmt = flat_stmt(init.limit)

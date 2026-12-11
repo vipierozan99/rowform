@@ -14,8 +14,6 @@ import sqlalchemy as sa
 from conftest import engine_at, pg_url, sqlite_url
 from sqlalchemy.engine.interfaces import CacheStats
 
-import rowform as rf
-
 #: Declared in a schema that does not exist; every test reaches it through a map.
 ITEMS = sa.Table(
     "t_translated",
