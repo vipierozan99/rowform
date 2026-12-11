@@ -5,10 +5,15 @@ What the numbers are, how they were taken, and the mistakes that shaped the harn
 
 ## The claim
 
-**rowform's read costs about what SQLAlchemy Core's costs and returns typed
-dataclasses; the ORM costs 2–6x.** Not: rowform is faster than Core. At equal work
-Core's C-built `Row` is a few percent ahead or tied; the `idiomatic` row's margin is
-skipping SQLAlchemy's execution path and a per-row dict pass before serialization.
+**rowform's read costs SQLAlchemy Core's plus building typed dataclasses from
+Core's rows; the ORM costs several times more.** Not: rowform is as fast as Core.
+rowform executes through Core, so Core's result layer runs first and the hydration
+pass is added to it.
+
+The results below predate that move and are to be re-recorded. Then rowform ran
+statements on the driver connection under SQLAlchemy: its read cost about what
+Core's did, and the `idiomatic` row's margin was skipping SQLAlchemy's execution
+path and a per-row dict pass before serialization.
 
 Three shapes, because one shape is an extreme without saying so: `flat`
 (`int/str/str/bool`, where bypassing `Row` looks free), `join` (two entities per row),
@@ -156,6 +161,8 @@ the narrative is in git history (`docs/METHODOLOGY.md` before `ce8ac4f`).
 
 ## Open
 
+- Every table above predates executing through Core; re-record them on the
+  benchmark box with the recipe, on a `bench/` branch.
 - A concurrent-throughput number (`bench load`, GC on, 50-row reads) has never been
   published; it is the number a service actually buys.
 - All runs are loopback. An injected RTT (`tc qdisc add dev lo root netem delay 250us`)

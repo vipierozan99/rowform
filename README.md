@@ -132,8 +132,9 @@ the driver's exception as `.orig`.
 
 ## Performance
 
-These numbers predate rowform executing through Core and are to be re-recorded;
-rowform now runs Core's execution path and its result layer, then hydrates.
+These numbers predate rowform executing through Core and are to be re-recorded.
+rowform now runs Core's execution path and its result layer, then hydrates, so a
+read costs Core's plus the hydration pass; expect it above Core, not level with it.
 
 Medians, ms per read of 1000 rows (`@1` is one row), one contender per process, GC
 off, pinned cores, CPU boost off, byte-identical output enforced before timing.
@@ -151,11 +152,11 @@ postgres 16 (asyncpg, loopback):
 | SQLAlchemy Core | 1.278 | 2.189 | 4.273 | | 1.00x |
 | SQLAlchemy ORM | 6.780 | 11.412 | 12.144 | | 5.31x / 5.21x / 2.84x |
 
-**rowform costs about what Core costs and returns typed dataclasses where Core
-returns tuples; the ORM costs 2–6x.** It is not faster than Core's result layer:
-SQLAlchemy 2.0 builds `Row` in C, and a plain dataclass constructor matches the
-generated hydrator. The idiomatic margin was skipping SQLAlchemy's execution path,
-which rowform no longer does, and a dict pass before serialization. All of this is
+**rowform costs Core's read plus building the dataclasses, and returns typed
+dataclasses where Core returns tuples; the ORM costs several times more.** It is
+not faster than Core: it runs Core's whole path first. The table above, from
+before that, shows rowform level with Core and an idiomatic margin that came from
+skipping SQLAlchemy's execution path, which rowform no longer does. All of this is
 CPU on loopback; over a real network
 the round trips dominate and every row above converges. The sqlite table, the
 recipe, the gates and the lessons are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
