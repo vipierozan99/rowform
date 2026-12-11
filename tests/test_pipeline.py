@@ -76,10 +76,16 @@ class TestItWorks:
                 )
         assert caught.value.statement is None  # the driver cannot say which one failed
 
-    async def test_reads_still_work_inside_one(self, psycopg_engine):
-        async with psycopg_engine.begin() as conn, conn.pipeline():
-            rows = await conn.fetch_all(sa.select(Author).order_by(Author.id))
-        assert rows
+    async def test_reads_are_refused_inside_one(self, psycopg_engine):
+        """Core reads a statement's result as it executes; pipelined, there is none
+        until the pipeline synchronises, so a read would find no rows."""
+        read = sa.select(Author).order_by(Author.id)
+        async with psycopg_engine.begin() as conn:
+            async with conn.pipeline():
+                for attempt in (conn.fetch_all, conn.execute, conn.stream):
+                    with pytest.raises(rowform.UnsupportedError, match="inside a pipeline"):
+                        await attempt(read)
+            assert await conn.fetch_all(read)
 
 
 class TestWhereThereIsNone:

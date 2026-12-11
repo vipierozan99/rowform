@@ -2,7 +2,7 @@
 and `logging.getLogger("rowform")` at DEBUG.
 
 Both exist because a service needs to answer "which query was slow" without
-reaching into a `CoreQuery`, and because there was previously no way to answer it
+reaching into SQLAlchemy, and because there was previously no way to answer it
 at all — the library imported `logging` nowhere.
 
 The hook is on the caller's path, so the cost of *not* using it is part of the
@@ -20,6 +20,7 @@ from contextlib import aclosing, contextmanager
 import pytest
 import sqlalchemy as sa
 from conftest import Author, seed, sqlite_db
+from sqlalchemy import event
 from sqlalchemy.engine.interfaces import CacheStats
 
 import rowform as rf
@@ -134,26 +135,17 @@ class TestObserver:
         assert await engine.fetch_all(sa.select(Author))
 
     async def test_an_observer_attached_mid_statement_reports_no_uptime(self, sqlite_engine):
-        """The observer is captured once, at the start of the operation. If it was
-        None then, attaching one before the statement finishes must not make
-        `_observe` fire with a `start` of 0.0 and report the whole process uptime
-        as the duration — the statement began before any observer existed, so it
-        is simply not reported (F4)."""
+        """Every statement is timed whether or not an observer is attached, so one
+        attached while a statement runs reports that statement with its own
+        duration, never a `start` of 0.0 and the whole process uptime (F4)."""
         seen: list[tuple[str, float, int | None]] = []
-        original = sqlite_engine.driver.fetch
 
-        async def attach_then_fetch(*args, **kwargs):
+        def attach(*_args):
             sqlite_engine.observer = lambda *call: seen.append(call)
-            return await original(*args, **kwargs)
 
-        sqlite_engine.driver.fetch = attach_then_fetch
+        event.listen(sqlite_engine.sa_engine.sync_engine, "before_cursor_execute", attach)
         assert sqlite_engine.observer is None
 
-        await sqlite_engine.fetch_all(sa.select(Author))
-        assert seen == [], "the in-flight statement predates the observer"
-
-        # The next statement is wholly inside the observer's lifetime, so it is
-        # reported — with a real duration, not the uptime the bug produced.
         await sqlite_engine.fetch_all(sa.select(Author))
         assert len(seen) == 1
         assert 0 <= seen[0][1] < 10
@@ -230,16 +222,16 @@ class TestAround:
             async for _ in rows:
                 outside.append(_CURRENT.get())
         assert outside == [None] * 4
-        assert len(spans.spans) >= 2, "one span per chunk round trip"
+        assert len(spans.spans) == 1, "one span per statement; a chunk fetch is not one"
 
-    async def test_the_execute_stream_is_spanned_per_chunk_too(self, engine):
+    async def test_the_execute_stream_is_spanned_once(self, engine):
         spans = Spans()
         engine.around = spans
         async with engine.connect() as conn:
             result = await conn.stream(sa.select(Author.name).order_by(Author.id), chunk=2)
             names = [row[0] async for row in result]
         assert names == ["ada", "brian", "carol", "dan"]
-        assert len(spans.spans) >= 2
+        assert len(spans.spans) == 1
 
     async def test_it_can_be_passed_to_the_constructor(self, sqlite_path):
         spans = Spans()
@@ -251,14 +243,13 @@ class TestAround:
 
 class TestLogging:
     @pytest.mark.own_cache
-    async def test_compiling_and_hydrating_are_logged_at_debug(self, sqlite_path, caplog):
+    async def test_hydrating_is_logged_at_debug(self, sqlite_path, caplog):
         async with sqlite_db(sqlite_path) as db:
             await seed(db)
             with caplog.at_level(logging.DEBUG, logger="rowform"):
                 await db.fetch_all(sa.select(Author).limit(1))
 
         messages = [r.message for r in caplog.records if r.name == "rowform"]
-        assert any("compiled:" in m for m in messages)
         assert any("hydrator built:" in m for m in messages)
 
     @pytest.mark.own_cache
@@ -343,11 +334,13 @@ class TestTheObserverIsToldWhatTheCacheDid:
             for n in (8302, 8303):
                 await conn.execute(sa.insert(Author.__table__).values(id=n, name="a", active=True))
             await conn.execute_many(sa.insert(Author.__table__), sets)
-        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT, CacheStats.CACHE_HIT]
+        # Core compiles an executemany apart from a single execute.
+        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT, CacheStats.CACHE_MISS]
 
-    async def test_a_hoisted_query_was_never_looked_up(self, engine, statuses):
+    async def test_a_hoisted_query_is_looked_up_as_its_statement(self, engine, statuses):
         await engine.fetch_all(engine.prepare(sa.select(Author)))
-        assert statuses == [None]
+        await engine.fetch_all(sa.select(Author))
+        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
 
 
 class TestAStatementWithNoCacheKey:
@@ -369,8 +362,8 @@ class TestAStatementWithNoCacheKey:
 
     async def test_preparing_it_yourself_is_the_deliberate_form(self, engine, statuses):
         """A statement meant to compile per call (a multi-row `VALUES`) says so by
-        being prepared at the call; nothing is looked up, so nothing warns."""
+        being prepared at the call, and does not warn; the observer still hears."""
         with warnings.catch_warnings():
             warnings.simplefilter("error", rf.UncacheableStatementWarning)
             assert await engine.fetch_all(engine.prepare(uncacheable()))
-        assert statuses == [None]
+        assert statuses == [CacheStats.NO_CACHE_KEY]
