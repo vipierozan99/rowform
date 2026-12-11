@@ -40,11 +40,12 @@ fixed matrix, and its fallbacks (`planner.py:84`, `:93`) never run.
 - [x] Checked it bites: with outer-join nullability or a model's column order
       broken in the planner, it fails within a few examples. 6,000 examples
       across two seeds found nothing in the planner itself.
-- [ ] **Open question, not changed:** a bare `text()` column's `Result` key is
-      its text (`'t'`, `1 AS one`), where Core's is the name the driver reports
-      (`?column?` on postgres, `one`). `result.keys_for` documents this. Matching
-      Core needs the column names from the driver, which rowform skips on
-      psycopg for cost. The generator compares keys only without `text()`.
+- [x] A bare `text()` column's `Result` key was its text (`'t'`, `1 AS one`),
+      where Core's is the name the driver reports (`?column?` on postgres,
+      `one`). Decided: match Core. A statement with such a column reads the
+      driver's names on its first run (psycopg only then, for cost); a stream of
+      one runs to its first chunk before returning, as Core's has executed by
+      then. The generator now compares keys with `text()` too.
 
 ## 2. Postgres-only types
 
@@ -153,18 +154,37 @@ unnoticed.
         must not stop the later defaults; each mismatch message's detail; a
         plan that differs only in the model class.
 
+      mutmut is now a dev dependency, configured in `pyproject.toml` and run
+      with `just mutate` (CONTRIBUTING.md). Run from the repo on the final
+      code, `drivers.py` included, `own_cache` tests left out: 2500 mutants,
+      2205 caught (2196 killed, 7 timeouts, 2 crashes), 214 survived, 81
+      reached by no selected test (the postgres drivers' streams, COPY and
+      error translation) — 91% of the tested mutants, against 77% at first.
+      Two survivors pointed at the new code and now have tests: a cancelled
+      sqlite stream between chunks, and the chunk-size guard on a stream that
+      learnt its column names. The rest are of the kinds listed above; most
+      (`_chunks`, `_run_many`, `_bind_in`, `_fetch`'s stale retry) are in
+      engine code that only the postgres runs reach.
+
 ## Found on the way
 
 - [x] A sqlite read cancelled inside `begin()` took the statement's whole run
       to unwind (41s in `test_cancellation.py`): the scope's ROLLBACK queued
       behind it in aiosqlite's thread before `_checkout` could interrupt it.
       `begin()` interrupts first now; `cancel_after` requires a prompt unwind.
-      Not fixed, and the same in Core: a `begin_nested()` block cancelled on
-      sqlite waits the same way, in SQLAlchemy's own context manager.
+- [x] The same wait inside `begin_nested()`, or inside a transaction of an
+      `AsyncConnection` rowform was bound to: the rollback is SQLAlchemy's. The
+      sqlite driver now interrupts a read where the cancellation lands, or any
+      statement outside a transaction. Not a write inside one: sqlite rolls the
+      whole transaction back, so a savepoint's ROLLBACK TO would fail and turn
+      the `CancelledError` into an `OperationalError`. `begin()` still
+      interrupts a write, safely; one cancelled inside a savepoint waits, as it
+      does under Core.
 
 ## Stale docs (updated in one pass)
 
 - [x] `docs/API.md`: `rf.plan(statement, compiled=None)`; a bare `text()`
       column's key, stated against Core's.
 - [x] `CONTRIBUTING.md`: the generated tests, Core as their oracle, and
-      `ROWFORM_HYPOTHESIS_SCALE`.
+      `ROWFORM_HYPOTHESIS_SCALE`; `just mutate`.
+- [x] `docs/API.md`: a bare `text()` column's key now matches Core's.
