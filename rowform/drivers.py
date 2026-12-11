@@ -23,6 +23,9 @@ from .errors import ConfigurationError, UnsupportedError
 class Driver(ABC):
     """One driver's primitives; `driver_for()` picks one from the dialect."""
 
+    #: The execution options that run a one-shot SELECT outside a transaction.
+    autocommit: dict[str, Any] = {"isolation_level": "AUTOCOMMIT"}  # noqa: RUF012
+
     #: True when the driver connection is still outside a transaction SQLAlchemy has
     #: opened, and needs `enter_transaction()` before COPY (asyncpg only).
     defers_transaction = False
@@ -91,6 +94,11 @@ class Driver(ABC):
 class SqliteDriver(Driver):
     """aiosqlite."""
 
+    # Not SQLAlchemy's AUTOCOMMIT: resetting it on checkin costs a PRAGMA and undoes
+    # `configure()`'s `isolation_level = None`, under which sqlite already runs a
+    # statement outside a transaction unless `BEGIN` is sent.
+    autocommit = {"rowform_no_begin": True}  # noqa: RUF012
+
     def configure(self, engine: Any) -> None:
         """SQLAlchemy's documented pysqlite recipe: `isolation_level=None` and an explicit
         `BEGIN` on the `begin` event. Without it `begin_nested()`'s savepoint lands
@@ -113,6 +121,8 @@ class SqliteDriver(Driver):
 
         @event.listens_for(sync, "begin")
         def _explicit_begin(conn: Any) -> None:
+            if conn.get_execution_options().get("rowform_no_begin"):
+                return
             # Driver connection: one worker-thread hop, not the cursor adapter's three.
             # `await_only` is safe: rowform is async-only, so this runs in a greenlet.
             await_only(conn.connection.driver_connection.execute("BEGIN"))

@@ -80,6 +80,13 @@ class Engine:
         self.sa_engine = engine
         self.driver: Driver = driver_for(engine.dialect)
         self.driver.configure(engine)
+        # A one-shot SELECT fetched whole is one statement, so it runs in autocommit:
+        # no BEGIN and no ROLLBACK around it. Not where the caller chose an isolation
+        # level (`_on_connect_isolation_level`, SQLAlchemy-private): theirs applies.
+        chosen = engine.get_execution_options().get("isolation_level") or getattr(
+            engine.dialect, "_on_connect_isolation_level", None
+        )
+        self._reads = engine if chosen else engine.execution_options(**self.driver.autocommit)
         #: Reassignable at any time; `None` disables it. Exceptions it raises are
         #: not caught — it runs on the caller's path.
         self.observer = observer
@@ -225,7 +232,7 @@ class Engine:
                     yield row
             return
         async with (
-            self._oneshot(statement) as own,
+            self._oneshot(statement, stream=True) as own,
             aclosing(self._stream_rows(own, statement, params, chunk)) as rows,
         ):
             async for row in rows:
@@ -445,12 +452,23 @@ class Engine:
         return wrapped
 
     @asynccontextmanager
-    async def _oneshot(self, statement: Any) -> AsyncIterator[AsyncConnection]:
-        """A one-shot's own scope: committed unless the statement is a SELECT."""
-        async with self._checkout(commit=not getattr(statement, "is_select", False)) as (
-            sa_conn,
-            _,
-        ):
+    async def _oneshot(
+        self, statement: Any, *, stream: bool = False
+    ) -> AsyncIterator[AsyncConnection]:
+        """A one-shot's own scope: committed unless the statement is a SELECT. A
+        SELECT fetched whole runs in autocommit (`_reads`); a stream keeps its
+        transaction, which a server-side cursor needs.
+        """
+        engine = self.sa_engine
+        if not getattr(statement, "is_select", False):
+            cm = engine.begin()
+        elif stream or engine.sync_engine.pool.dispatch.checkout:
+            # A `checkout` listener may have opened a transaction, where psycopg
+            # refuses to change autocommit: the read runs inside it.
+            cm = engine.connect()
+        else:
+            cm = self._reads.connect()
+        async with cm as sa_conn:
             yield sa_conn
 
     @asynccontextmanager
