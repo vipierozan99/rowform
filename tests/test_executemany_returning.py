@@ -11,8 +11,6 @@ import pytest
 import sqlalchemy as sa
 from conftest import Author, engine_at, pg_url, sqlite_url
 
-import rowform as rf
-
 ITEMS = sa.Table(
     "t_many_returning",
     sa.MetaData(),
@@ -131,7 +129,7 @@ class TestAnUpdateOrDelete:
         sets = [{"n": "a"}, {"n": "b"}]
         with pytest.raises(sa.exc.StatementError, match="RETURNING when executemany"):
             await _core(db, statement, sets)
-        with pytest.raises(rf.StatementError, match="RETURNING"):
+        with pytest.raises(sa.exc.StatementError, match="RETURNING when executemany"):
             await db.execute(statement, sets)
 
     async def test_without_returning_still_runs(self, db):

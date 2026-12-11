@@ -11,8 +11,6 @@ import pytest
 import sqlalchemy as sa
 from conftest import engine_at, pg_url, sqlite_url
 
-import rowform as rf
-
 T = sa.Table(
     "t_many_defaults",
     sa.MetaData(),
@@ -86,11 +84,3 @@ class TestNoParameters:
         await db.execute(sa.insert(T), parameters)
         assert [tuple(row) for row in await db.execute(ROWS)] == expected
 
-
-class TestAQueryCompiledWithoutItsKeys:
-    def test_keeps_a_value_given_to_bind(self):
-        """`CoreQuery(insert(t))` lists every defaulted column, so `bind()` must
-        not put the default over a value it is handed."""
-        query = rf.CoreQuery(sa.insert(T), sa.create_engine("sqlite://").dialect)
-        _, bound = query.bind({"id": 1, "name": "b", "size": 3, "made": 4, "stamp": 5})
-        assert bound == (1, "b", 3, 4, 5)

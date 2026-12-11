@@ -156,25 +156,6 @@ class TestAListOfOneSet:
         assert sent == expected
 
 
-class TestTheCompiles:
-    def test_are_kept_with_the_prepared_query(self, db):
-        """Each built on first use, then reused: a prepared write is compiled once
-        per parameter key set and way it runs, as a bare statement is cached."""
-        query = db.prepare(sa.insert(SERIAL))
-        one = query._variant(("name",), False)
-        assert one is not query
-        assert query._variant(("name",), False) is one
-        assert query._variant(("name",), True) not in (query, one)
-        assert query._variant(("name", "size"), False) not in (query, one)
-        assert query._variant(None, False) is query
-
-    async def test_a_select_has_none(self, db):
-        """A read compiles the same whatever its parameters, so it builds nothing."""
-        query = db.prepare(sa.select(SERIAL.c.name).where(BY_KEY))
-        assert await db.fetch_all(query, key=1) == ["p"]
-        assert query._variants is None
-
-
 def _rows(table):
     return sa.select(table.c.id, table.c.name, table.c.status, table.c.size).order_by(table.c.id)
 

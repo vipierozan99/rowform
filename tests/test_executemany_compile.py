@@ -103,8 +103,8 @@ class TestAListOfOneSet:
 
 class TestASingleExecute:
     async def test_does_not_leave_the_generated_key_unread(self, db):
-        """Compiled for one set, the INSERT returns its key. rowform has no
-        `inserted_primary_key` to put it in, but must still read past it."""
+        """Compiled for one set, the INSERT returns its key, into Core's
+        `inserted_primary_key`."""
         result = await db.execute(sa.insert(COMPUTED), ONE)
-        assert result.rowcount == 1
+        assert result.inserted_primary_key == (1,)
         assert await db.fetch_all(sa.select(COMPUTED.c.id)) == [1]

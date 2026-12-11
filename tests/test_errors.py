@@ -119,20 +119,17 @@ class TestConfigurationError:
         with pytest.raises(rowform.ConfigurationError, match="no rowform driver"):
             rowform.Engine(engine)
 
-    def test_an_impossible_cache_size(self, sqlite_path):
-        with pytest.raises(rowform.ConfigurationError, match="cache_size"):
-            rowform.Engine(create_async_engine(sqlite_url(sqlite_path)), cache_size=0)
-
-    async def test_a_core_query_from_another_driver_is_refused(self, sqlite_engine):
-        """A CoreQuery compiled for another driver carries the wrong paramstyle,
-        so running it would surface as a cryptic driver error. The engine refuses
-        it up front — the CoreQuery-track equivalent of the parity check the bind=
-        path does in `_resolve` (F6)."""
+    async def test_a_core_query_from_another_driver_runs_as_its_statement(
+        self, sqlite_engine
+    ):
+        """It runs as the statement it was compiled from, which Core compiles for
+        this engine; another driver's paramstyle never reaches this one."""
         from sqlalchemy.dialects.postgresql import asyncpg as pg_asyncpg
 
         foreign = rowform.CoreQuery(sa.select(Author), pg_asyncpg.dialect())
-        with pytest.raises(rowform.ConfigurationError, match="paramstyle"):
-            await sqlite_engine.fetch_all(foreign)
+        assert await sqlite_engine.fetch_all(foreign) == await sqlite_engine.fetch_all(
+            sa.select(Author)
+        )
 
 
 # --------------------------------------------------------------------------
@@ -160,7 +157,6 @@ class TestStatementError:
         result = await engine.execute(
             sa.insert(Author.__table__).values(id=9002, name="z", active=True)
         )
-        assert result.rowcount == 1
         with pytest.raises(sa.exc.ResourceClosedError):
             result.all()
 

@@ -1,29 +1,26 @@
-"""The compiled-statement cache is bounded, and evicts the least recently used.
+"""rowform's plans follow SQLAlchemy's compiled cache, and go when it evicts.
 
-`fetch_all` compiles a bare statement once and keeps it under SQLAlchemy's
-structural cache key. That key is structural, so an application whose statements
-vary in *shape* per request mints a new one every time, and an uncapped dict held
-every one of them for the life of the process.
+A plan is kept per compiled statement Core cached, held weakly, so Core's own
+`query_cache_size` bounds it: an application whose statements vary in *shape* per
+request does not grow a cache of rowform's beside Core's.
 
 Note what does *not* grow it: `Author.id.in_([...])` compiles to a single
 expanding placeholder, so every list length shares one key. The shape that grows
 is a varying number of clauses, which is what these tests build.
-
-Eviction is by least-recent *use*, not by insertion: a plain cap would throw out
-whatever compiled first, which in a long-lived service is its startup statements.
 """
 
 from __future__ import annotations
 
+import gc
+
 import pytest
 import sqlalchemy as sa
-from conftest import Author, seed, sqlite_db, sqlite_url
-from sqlalchemy.ext.asyncio import create_async_engine
+from conftest import Author, seed, sqlite_db
 from sqlalchemy.orm import Mapped
 
 import rowform
 
-# These count and evict entries, so each test's engine keeps its own cache.
+# These count entries, so each test's engine keeps its own cache.
 pytestmark = pytest.mark.own_cache
 
 
@@ -34,35 +31,28 @@ def varied(n: int) -> sa.Select:
 
 @pytest.fixture
 async def db(sqlite_path):
-    """A freshly-opened engine, so cache counts start from zero and are exact."""
-    async with sqlite_db(sqlite_path) as engine:
+    """A freshly-opened engine, so counts start from zero and are exact."""
+    async with sqlite_db(sqlite_path, query_cache_size=8) as engine:
         await seed(engine)
-        engine._queries.clear()  # seeding compiles statements of its own
+        engine._plans.clear()  # seeding plans statements of its own
         yield engine
 
 
 class TestBounding:
-    async def test_it_stops_growing(self, db):
-        db._cache_size = 8
+    async def test_it_stops_growing_with_cores_cache(self, db):
         for n in range(1, 40):
             await db.fetch_all(varied(n))
-        assert db.cached_statements == 8
+        gc.collect()
+        # Core's LRU cache prunes past half again its size, not at it.
+        assert db.cached_statements <= 12
 
     async def test_results_stay_correct_across_eviction(self, db):
-        """An evicted statement recompiles; it must not come back wrong."""
-        db._cache_size = 2
+        """An evicted statement is planned again; it must not come back wrong."""
         expected = [a.id for a in await db.fetch_all(sa.select(Author))]
-        for n in range(1, 12):
+        for n in range(1, 30):
             await db.fetch_all(varied(n))
+        gc.collect()
         assert [a.id for a in await db.fetch_all(sa.select(Author))] == expected
-
-    async def test_none_means_unbounded(self, sqlite_path):
-        async with sqlite_db(sqlite_path, cache_size=None) as engine:
-            await seed(engine)
-            engine._queries.clear()
-            for n in range(1, 25):
-                await engine.fetch_all(varied(n))
-            assert engine.cached_statements == 24
 
     async def test_an_expanding_in_shares_one_entry(self, db):
         """Worth pinning: the obvious "dynamic statement" is not one."""
@@ -70,37 +60,12 @@ class TestBounding:
             await db.fetch_all(sa.select(Author).where(Author.id.in_(list(range(n)))))
         assert db.cached_statements == 1
 
-    async def test_a_hoisted_query_is_not_cached_at_all(self, db):
-        """`prepare()` hands back the query; nothing is stored, so a caller
-        holding their own statements cannot grow this."""
+    async def test_a_hoisted_query_shares_its_statements_entry(self, db):
         hoisted = db.prepare(sa.select(Author))
         for _ in range(5):
             await db.fetch_all(hoisted)
-        assert db.cached_statements == 0
-
-    def test_an_impossible_size_is_refused(self, sqlite_path):
-        for bad in (0, -1):
-            with pytest.raises(rowform.ConfigurationError, match="cache_size"):
-                rowform.Engine(create_async_engine(sqlite_url(sqlite_path)), cache_size=bad)
-
-
-class TestEvictionOrder:
-    async def test_the_least_recently_used_goes_first(self, db):
-        """Use A, then B, then A again, then add C at a cap of two: B is the one
-        that has not been used recently, so B goes — not A, which is older but
-        hotter."""
-        db._cache_size = 2
-        a, b, c = varied(1), varied(2), varied(3)
-
-        await db.fetch_all(a)
-        await db.fetch_all(b)
-        await db.fetch_all(a)  # A is now the most recently used
-        await db.fetch_all(c)  # evicts one
-
-        keys = [key[0] for key in db._queries]
-        assert a._generate_cache_key().key in keys, "the hot statement was evicted"
-        assert b._generate_cache_key().key not in keys
-        assert c._generate_cache_key().key in keys
+        await db.fetch_all(sa.select(Author))
+        assert db.cached_statements == 1
 
     async def test_a_repeated_statement_reuses_its_entry(self, db):
         for _ in range(10):
@@ -108,60 +73,33 @@ class TestEvictionOrder:
         assert db.cached_statements == 1
 
 
-class TestResolveOnce:
-    async def test_the_executemany_path_resolves_the_statement_once(self, db, monkeypatch):
-        """`execute(stmt, [sets])` used to resolve the statement in `Engine.execute`
-        and again in `Connection.execute_many` — the second structural cache-key
-        computation `resolved` exists to avoid (F8)."""
-        calls = 0
-        original = db._query_for
-
-        def counting(statement, params=None):
-            nonlocal calls
-            calls += 1
-            return original(statement, params)
-
-        monkeypatch.setattr(db, "_query_for", counting)
-        await db.execute(
-            sa.insert(Author.__table__),
-            [
-                {"id": 8001, "name": "a", "active": True},
-                {"id": 8002, "name": "b", "active": True},
-            ],
-        )
-        assert calls == 1
-
-
+@pytest.mark.filterwarnings("ignore::rowform.UncacheableStatementWarning")
 class TestUncacheableStatements:
     """SQLAlchemy declines to cache some constructs, and says so by returning no
     cache key at all. Those must still run.
 
     `postgresql.insert()` sets `inherit_cache = False`, so *every* ON CONFLICT
-    upsert lands here — reading `.key` off the None crashed with an
-    `AttributeError` naming neither the statement nor the cause.
+    upsert lands here.
     """
 
-    async def test_a_statement_with_no_cache_key_still_runs(self, db):
+    @staticmethod
+    def uncacheable() -> sa.Select:
         class Uncacheable(sa.sql.expression.Select):
             inherit_cache = False
 
         stmt = sa.select(Author).where(Author.id > 0)
         stmt.__class__ = Uncacheable
         assert stmt._generate_cache_key() is None, "precondition: not cacheable"
+        return stmt
 
-        rows = await db.fetch_all(stmt)
-        assert rows, "an uncacheable statement must still return its rows"
+    async def test_a_statement_with_no_cache_key_still_runs(self, db):
+        assert await db.fetch_all(self.uncacheable()), "it must still return its rows"
 
-    async def test_an_uncacheable_statement_is_not_cached(self, db):
-        class Uncacheable(sa.sql.expression.Select):
-            inherit_cache = False
-
-        stmt = sa.select(Author).where(Author.id > 0)
-        stmt.__class__ = Uncacheable
-
+    async def test_an_uncacheable_statement_is_not_kept(self, db):
         for _ in range(3):
-            await db.fetch_all(stmt)
-        assert db.cached_statements == 0, "a keyless statement must not enter the cache"
+            await db.fetch_all(self.uncacheable())
+        gc.collect()
+        assert db.cached_statements == 0, "a keyless statement must not stay planned"
 
 
 class TestValuesSetWithParams:
