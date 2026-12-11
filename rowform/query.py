@@ -135,7 +135,8 @@ class CoreQuery(Generic[R]):
 
             if self._plan is None:
                 raise PlanError("this statement returns no rows; it has no result metadata")
-            metadata = SimpleResultMetaData(keys_for(self._plan, self._compiled, self._names))
+            names = [c.keyname or str(c.name) for c in self._compiled._result_columns]
+            metadata = SimpleResultMetaData(keys_for(self._plan, self._names or names))
             if not self.needs_names:
                 self._metadata = metadata
         return metadata

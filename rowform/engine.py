@@ -25,9 +25,10 @@ from sqlalchemy.engine.interfaces import CacheStats
 from sqlalchemy.engine.result import SimpleResultMetaData
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncResult
+from sqlalchemy.util import await_only
 
 from .compile import compile_hydrator
-from .connection import _ACTIVE, _RUNNING, Connection, _Run
+from .connection import _ACTIVE, _RUNNING, Connection, _partitions, _Run
 from .drivers import Driver, driver_for
 from .errors import (
     ConfigurationError,
@@ -257,8 +258,8 @@ class Engine:
                     yield row
             return
         async with (
-            self._oneshot(statement) as sa_conn,
-            aclosing(self._stream_rows(sa_conn, statement, params, chunk)) as rows,
+            self._oneshot(statement) as own,
+            aclosing(self._stream_rows(own, statement, params, chunk)) as rows,
         ):
             async for row in rows:
                 yield row
@@ -270,7 +271,7 @@ class Engine:
         shape = self._shape(statement, result)
         total = 0
         try:
-            async for part in result.partitions(chunk):
+            async for part in _partitions(run, result, chunk):
                 total += len(part)
                 for row in shape.hydrate(part):
                     yield row
@@ -308,7 +309,10 @@ class Engine:
         Narrowed to `LIMIT 1` where that is safe (`_one_row`). For one column of the
         row, narrow the statement with `with_only_columns` instead.
         """
-        rows = await self.fetch_all(_one_row(_statement(statement)), **params)
+        self._reject_if_in_transaction("fetch_one")
+        statement = _require_rows(_one_row(_statement(statement)))
+        async with self._oneshot(statement) as sa_conn:
+            rows = await self._fetch(sa_conn, statement, params)
         return rows[0] if rows else None
 
     # --- writes -------------------------------------------------------------
@@ -434,11 +438,6 @@ class Engine:
             dbapi_conn = fairy.dbapi_connection
             try:
                 yield conn, dbapi_conn
-            except asyncio.CancelledError:
-                # The statement may still be running (aiosqlite's worker thread) and
-                # the pool will hand this connection to the next borrower regardless.
-                await self.driver.on_cancelled(self.driver.native(dbapi_conn))
-                raise
             except Exception as err:
                 if self._is_disconnect(err, fairy.dbapi_connection):
                     await conn.invalidate()
@@ -559,11 +558,6 @@ class Engine:
                 conn._enter()
                 try:
                     yield conn
-                except asyncio.CancelledError:
-                    # A write the driver left running: interrupting it rolls the
-                    # transaction back, which the rollback on the way out expects.
-                    await self.driver.on_cancelled(self.driver.native(dbapi_conn))
-                    raise
                 finally:
                     conn._exit()
 
@@ -651,7 +645,7 @@ class Engine:
         if _context(result).cache_hit is CacheStats.NO_CACHE_KEY:
             warnings.warn(
                 f"SQLAlchemy gave this statement no cache key, so it is compiled on "
-                f"every call: {run.sql}",
+                f"every call: {run.statements[-1][0] if run.statements else statement}",
                 UncacheableStatementWarning,
                 stacklevel=_frames_to_caller(),
             )
@@ -683,7 +677,7 @@ class Engine:
         run = _RUNNING.get()
         if run is None or run.engine is not self:
             return
-        run.sql = statement
+        run.statements.append([statement, 0.0])
         around = self.around
         if around is not None:
             run.around = around(statement)
@@ -694,17 +688,25 @@ class Engine:
         run = _RUNNING.get()
         if run is None or run.engine is not self:
             return
-        run.seconds += perf_counter() - run.start
+        run.statements[-1][1] = perf_counter() - run.start
         if run.around is not None:
             around, run.around = run.around, None
             around.__exit__(None, None, None)
 
     def _error(self, context: Any) -> None:
         run = _RUNNING.get()
-        if run is None or run.engine is not self or run.around is None:
+        if run is None or run.engine is not self:
+            return
+        if isinstance(context.original_exception, asyncio.CancelledError):
+            # Core invalidates the connection next, and closing aiosqlite's queues
+            # behind the statement still running in its thread: interrupt it first.
+            dbapi_connection = context.connection.connection.dbapi_connection
+            await_only(self.driver.on_cancelled(self.driver.native(dbapi_connection)))
+        if run.around is None:
             return
         around, run.around = run.around, None
-        err = context.original_exception
+        # The exception as the caller will see it, once Core has wrapped it.
+        err = context.sqlalchemy_exception or context.original_exception
         around.__exit__(type(err), err, err.__traceback__)
 
     def _around(self, sql: str) -> AbstractContextManager[Any]:
@@ -712,11 +714,17 @@ class Engine:
         return _NO_AROUND if around is None else around(sql)
 
     def _observe(self, run: _Run, rows: int | None, result: Any) -> None:
-        """Hand one completed statement to the observer: the driver's time, from
-        Core's cursor events, and what Core's cache did."""
+        """Hand each statement Core sent to the observer: the driver's time, from
+        Core's cursor events, and what Core's cache did. Rows are counted per
+        execute, so a batched executemany reports none per batch."""
         observer = self.observer
-        if observer is not None and run.sql is not None:
-            observer(run.sql, run.seconds, rows, _context(result).cache_hit)
+        if observer is None:
+            return
+        cache = _context(result).cache_hit
+        if len(run.statements) > 1:
+            rows = None
+        for sql, seconds in run.statements:
+            observer(sql, seconds, rows, cache)
 
 
 class _Shape:
