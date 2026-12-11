@@ -42,8 +42,17 @@ def verify(cached: CoreQuery[Any], fresh: CoreQuery[Any], cache_key: Any) -> Non
         difference = _type_difference(theirs_column.type, ours_column.type)
         if difference is not None:
             _mismatch(own, f"the type of column {ours_column.keyname!r} differs in {difference}")
-    if repr(cached.entities) != repr(fresh.entities):
+    if _shape(cached.entities) != _shape(fresh.entities):
         _mismatch(own, f"the cached rows are {cached.entities!r}, not {fresh.entities!r}")
+
+
+def _shape(plan: Any) -> list[tuple[Any, ...]] | None:
+    """What decides how rows hydrate beyond their columns' types, compared above:
+    which runs of columns are which model, and whether an outer join may null one.
+    None for a write without RETURNING."""
+    if plan is None:
+        return None
+    return [(e[0], e[1], e[3]) if e[0] == "model" else ("column",) for e in plan.entities]
 
 
 def _mismatch(compiled: Any, what: str) -> None:

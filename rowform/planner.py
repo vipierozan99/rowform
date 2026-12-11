@@ -37,8 +37,11 @@ class Plan:
         self.wrap = len(entities) != 1
 
     def __repr__(self) -> str:
+        # A column by its type, not `str(column)`: that compiles with no dialect.
         parts = [
-            e[1].__name__ + ("|None" if e[3] else "") if e[0] == "model" else str(e[1])
+            e[1].__name__ + ("|None" if e[3] else "")
+            if e[0] == "model"
+            else type(e[1].type).__name__
             for e in self.entities
         ]
         return f"<Plan {', '.join(parts)}{'' if self.wrap else ' (unwrapped)'}>"
