@@ -12,10 +12,10 @@ clean connection. **sqlite stalled the pool every time.** aiosqlite runs each
 statement in a worker thread, and cancelling the awaiting task does not stop that
 thread, so the connection went back to the pool with the abandoned statement
 still running — the next borrower queued behind work nobody wanted, which looks
-exactly like a leak. The sqlite driver now interrupts a read where the cancellation
-lands, before any rollback — rowform's or SQLAlchemy's — queues behind it; a write
-inside a transaction is left to `begin()`, because interrupting it rolls the whole
-transaction back, and inside a savepoint it waits, as under Core.
+exactly like a leak. The sqlite driver now interrupts the statement where the
+cancellation lands, from Core's `handle_error` and before Core's rollback or
+invalidation queues behind it, and closes its cursor, so the file lock goes with
+the connection.
 
 That measurement predates the move onto SQLAlchemy's pool, so these tests are
 what carry the claim now rather than the note above: the pool being SQLAlchemy's

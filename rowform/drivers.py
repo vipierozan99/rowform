@@ -23,8 +23,13 @@ from .errors import ConfigurationError, UnsupportedError
 class Driver(ABC):
     """One driver's primitives; `driver_for()` picks one from the dialect."""
 
-    #: The execution options that run a one-shot SELECT outside a transaction.
-    autocommit: dict[str, Any] = {"isolation_level": "AUTOCOMMIT"}  # noqa: RUF012
+    #: The execution options that run a one-shot SELECT outside a transaction; none
+    #: on postgres, where Core's transaction stays. SQLAlchemy's asyncpg adapter
+    #: prepares and executes in two round trips, which a transaction pooler can send
+    #: to different servers, and psycopg drops its prepared statements only on a
+    #: ROLLBACK, so in autocommit one whose result type a migration changed fails on
+    #: every call until the connection is replaced.
+    autocommit: dict[str, Any] = {}  # noqa: RUF012
 
     #: True when the driver connection is still outside a transaction SQLAlchemy has
     #: opened, and needs `enter_transaction()` before COPY (asyncpg only).
