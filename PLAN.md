@@ -113,8 +113,45 @@ unnoticed.
 - [x] `ROWFORM_HYPOTHESIS_SCALE` multiplies every generated test's examples (a
       profile cannot: each test's own `max_examples` overrides it); the weekly
       canary sets it to 10.
-- [ ] One mutation-testing run (mutmut) over `rowform/`; record the score and
+- [x] One mutation-testing run (mutmut) over `rowform/`; record the score and
       surviving mutants, fix the tests they point at. Not a CI job.
+
+      mutmut 3.10, sqlite only (no server or poolers in the run), over every
+      module except `model.py` (its import-time code fails mutmut's forced-fail
+      check) and `drivers.py`. First run: 2170 mutants, 1672 killed, 484
+      survived, 11 with no test. Survivors were in pg-only code (`_copy_in`,
+      the stale-statement retry, `_chunks`, asyncpg status parsing) and in
+      `Connection`, where no test gave a scope any parameters.
+
+      After the tests below, the modules they cover were run again (killed /
+      survived): planner 208/16, verify 101/5, result 91/25, connection 335/56,
+      query 245/49. What is left there was checked by hand:
+      - equivalent: `_selected`'s `is_select` test (`exported_columns` is
+        `selected_columns` on a select), `getattr` defaults of `None` against
+        `()`, `_check=None`, `_shape`'s tag strings, message case changes;
+      - unreachable while declarations are checked: `_match_model`'s width and
+        foreign-column guards (a model declares exactly its from clause's
+        columns);
+      - a row-building cost only: `_scalar_source`/`result_for` mutants that
+        wrap every row in a tuple, which `.scalars()` then unwraps;
+      - pg-only: `rowcount_of`, `CoreQuery._shape`'s named-bind path;
+      - killed in the suite, not in the run: cache-status mutants, whose tests
+        (`own_cache`) are deselected there because mutmut runs pytest twice in
+        one process. Checked by applying two by hand.
+
+      What the run found:
+      - **A bug.** A join nested on the right, `a JOIN (b LEFT JOIN c)`, comes
+        wrapped in a `FromGrouping`; the planner's walk stopped there, so an
+        unmatched `c` hydrated as an object full of `None`. Fixed.
+      - **A false negative in `verify`.** It skipped any attribute whose
+        cached value came from SQLAlchemy, which hid a type held on one side
+        and `None` on the other. The skip now needs the same class on both.
+      - Tests: every `Connection` method sends its bind values and literals;
+        a scope's statements report their SQL, time and cache status; a
+        compound whose first select alone has `text()`; `text()` in
+        RETURNING; `Result.keys()` after two models; a supplied value that
+        must not stop the later defaults; each mismatch message's detail; a
+        plan that differs only in the model class.
 
 ## Found on the way
 
