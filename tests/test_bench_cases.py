@@ -17,7 +17,7 @@ from pathlib import Path
 
 BENCHMARKS = Path(__file__).resolve().parent.parent / "benchmarks"
 
-_CASE_PREFIXES = ("sqlite-", "postgres-", "mock-")
+_CASE_PREFIXES = ("sqlite-", "postgres-")
 
 
 def _app_route_paths() -> set[str]:

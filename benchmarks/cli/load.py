@@ -102,7 +102,7 @@ def _resolve_case(case: str) -> tuple[ContenderSpec, load_registry.LoadCase]:
     """Look up `case` in both registries: `harness/registry.py` for
     shape/backend/route (what `bench load` needs to provision the worker),
     `load/registry.py` for the locustfile that drives traffic at it. `bench
-    load` only knows how to provision sqlite/postgres backends, so a mock
+    load` only knows how to provision sqlite/postgres backends, so any other
     slug is rejected with a clear message rather than failing confusingly
     deeper in `_provision`."""
     try:

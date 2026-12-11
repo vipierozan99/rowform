@@ -43,6 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 import rowform as rf
 from benchmarks.harness.registry import ContenderInit, Target, Teardown, contender
+from benchmarks.harness.seed import bind
 from benchmarks.shapes.flat import User, UserORM, users_table
 from benchmarks.shapes.join import AUTHOR_FIELDS, POST_FIELDS, Author, AuthorORM, Post, PostORM
 from benchmarks.shapes.wide import Event, EventORM, Severity, events_table
@@ -86,7 +87,7 @@ def _sa_dsn_pg(dsn: str) -> str:
 def _compiled(statement: Any, dialect: Any) -> tuple[str, Any]:
     """`(sql, params)` for a floor — built here so a floor never shares an
     engine's cache."""
-    return rf.CoreQuery(statement, dialect).bind()
+    return bind(statement, dialect)
 
 
 # --------------------------------------------------------------------------
@@ -327,25 +328,6 @@ async def flat_rowform_oneshot(init: ContenderInit) -> tuple[Target, Teardown]:
 
 
 @contender(
-    "rowform (mock)",
-    backend="mock",
-    shape="flat",
-    description="rowform's row layer alone, canned driver rows — the perf gate's tripwire.",
-)
-async def flat_rowform_mock(init: ContenderInit) -> tuple[Target, Teardown]:
-    """Unprepared, so the per-request cache-key lookup is inside the timed region."""
-    from benchmarks.engines.mock import MockEngine
-
-    engine = MockEngine(init.handle, FLAT_FIELDS)
-    stmt = flat_stmt(init.limit)
-
-    async def target() -> bytes:
-        return dumps(_flat_objs(await engine.fetch_all(stmt)))
-
-    return target, engine.sa_engine.dispose
-
-
-@contender(
     "SQLAlchemy Core",
     backend="sqlite",
     shape="flat",
@@ -443,24 +425,6 @@ async def join_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardown]
             return dumps(await conn.fetch_all(query))
 
     return target, sa_engine.dispose
-
-
-@contender(
-    "rowform (mock)",
-    backend="mock",
-    shape="join",
-    description="rowform's join row layer alone, canned driver rows.",
-)
-async def join_rowform_mock(init: ContenderInit) -> tuple[Target, Teardown]:
-    from benchmarks.engines.mock import MockEngine
-
-    engine = MockEngine(init.handle, AUTHOR_FIELDS + POST_FIELDS)
-    stmt = join_stmt(init.limit)
-
-    async def target() -> bytes:
-        return dumps(_join_objs(await engine.fetch_all(stmt)))
-
-    return target, engine.sa_engine.dispose
 
 
 @contender(
