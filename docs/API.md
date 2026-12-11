@@ -389,7 +389,8 @@ gives `[Row(User,)]` and `fetch_all()` gives `[User]`. At two or more they agree
 repeated `id` is `id`, `id_1`, an unnamed expression `anon_1`, `func.count()`
 `count_1`. A whole model is keyed by its class name, and a column beside it keeps its
 own name even where Core's would be suffixed against the model's columns. A bare
-`text()` column is keyed by its text. A NULL in a single selected column is a row
+`text()` column is keyed by its text, where Core takes the name the driver reports
+(`?column?` on postgres, `one` for `text("1 AS one")`). A NULL in a single selected column is a row
 like any other: `one()` gives `(None,)`, `scalar_one()` gives `None`.
 
 ### `rf.active_connection() -> Connection | None`
@@ -460,7 +461,7 @@ SQLAlchemy (see [Disconnects](#disconnects) and the Errors note below it).
 | | |
 |---|---|
 | `rf.CoreQuery` | one statement compiled for one dialect: `.sql`, `.returns_rows`, `.is_select`, `.entities`, `.bind(params, extracted, schema_map)`, `.hydrator(dialect, description, type_codes)` |
-| `rf.plan(statement) -> Plan` | what the rows mean: a from clause selected whole is a model, anything else a scalar (a bare `text()` included); a hand-listed full column list stays scalars. `Plan.wrap` is true at two or more entities |
+| `rf.plan(statement, compiled=None) -> Plan` | what the rows mean, from the statement compiled for its dialect when given (without it the FROM list is found by a dialect-less compile, which refuses what only a dialect renders): a from clause selected whole is a model, anything else a scalar (a bare `text()` included); a hand-listed full column list stays scalars. `Plan.wrap` is true at two or more entities |
 | `rf.compile_hydrator(plan, dialect, coltypes)` | the generated `rows -> list` function; source on `__source__`; `PlanError` if the column counts disagree |
 | `rf.result_processor(column, dialect, coltype)` | the dialect-adapted type's decoder, or `None` for a bare store |
 | `rf.Driver` / `rf.driver_for(dialect)` | per-driver `fetch`/`stream`/`execute`/`execute_many`/`copy_in`/`pipeline`/`autocommit`, plus `errors`/`translate` for SQLAlchemy-compatible driver errors and `is_stale`/`invalidate`/`in_transaction`/`type_codes` for a schema that changed; each takes `native(dbapi_connection)`, the driver connection (on asyncpg, SQLAlchemy's adapter around it); the seam a mock replaces |

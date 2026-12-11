@@ -125,6 +125,9 @@ unnoticed.
       Not fixed, and the same in Core: a `begin_nested()` block cancelled on
       sqlite waits the same way, in SQLAlchemy's own context manager.
 
-## Stale docs (filled in as items land)
+## Stale docs (updated in one pass)
 
-- `docs/API.md`: `rf.plan(statement, compiled=None)` — pass the dialect's compile to plan what only a dialect renders.
+- [x] `docs/API.md`: `rf.plan(statement, compiled=None)`; a bare `text()`
+      column's key, stated against Core's.
+- [x] `CONTRIBUTING.md`: the generated tests, Core as their oracle, and
+      `ROWFORM_HYPOTHESIS_SCALE`.
