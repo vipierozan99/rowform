@@ -8,7 +8,9 @@ SQLAlchemy checked out, and the dialect is the wrapping engine's own.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
+import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -24,6 +26,11 @@ from .query import CoreQuery
 
 # Cursor names are per session: nested `fetch_iter`s on one connection need distinct ones.
 _STREAM_NAMES = itertools.count()
+
+#: A statement that cannot write: sqlite rolls back the whole transaction when it
+#: interrupts a write inside one, a read only the read.
+_READ = re.compile(r"\s*(SELECT|VALUES|WITH)\b", re.IGNORECASE)
+_WRITE = re.compile(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE)
 
 
 class Driver(ABC):
@@ -62,6 +69,12 @@ class Driver(ABC):
     def type_codes(description: Any) -> list[Any]:
         """The DBAPI type code of each column `fetch`/`stream` described."""
         return [column[1] for column in description]
+
+    @staticmethod
+    def column_names(description: Any) -> list[str]:
+        """The name of each column `fetch` described with `describe`, or `stream`
+        for a query that `needs_names`."""
+        return [column[0] for column in description]
 
     async def enter_transaction(self, sa_conn: Any) -> None:
         """Put the driver connection inside the transaction SQLAlchemy opened on
@@ -109,7 +122,8 @@ class Driver(ABC):
     def stream(
         self, conn: Any, sql: str, params: Any, chunk: int, query: CoreQuery[Any]
     ) -> AsyncGenerator[tuple[Any, Any], None]:
-        """Yield `(rows, description)` per chunk, incrementally from the server."""
+        """Yield `(rows, description)` per chunk, incrementally from the server; the
+        first even when empty, so an empty result still reports its columns."""
 
     @abstractmethod
     async def execute(self, conn: Any, sql: str, params: Any) -> Any: ...
@@ -176,20 +190,41 @@ class SqliteDriver(Driver):
         """`interrupt()` the statement still running in aiosqlite's worker thread."""
         await conn.interrupt()
 
+    @asynccontextmanager
+    async def _interrupted_on_cancel(self, conn: Any, sql: str) -> AsyncIterator[None]:
+        """A cancelled await leaves its statement running in aiosqlite's worker thread,
+        and whatever unwinds next — a rollback, SQLAlchemy's own for a savepoint —
+        queues behind it; so it is interrupted where the cancellation lands. Not a
+        write inside a transaction: sqlite would roll the whole transaction back, and
+        a savepoint's rollback then fail. That waits, as it does under Core.
+        """
+        try:
+            yield
+        except asyncio.CancelledError:
+            if not conn.in_transaction or (_READ.match(sql) and not _WRITE.search(sql)):
+                await conn.interrupt()
+            raise
+
     async def fetch(self, conn, sql, params, describe):
         # Cursor left unclosed here and in execute/execute_many: a sqlite3 cursor holds
         # no server resource, and `aiosqlite.Cursor.close` is a worker-thread hop.
-        cursor = await conn.execute(sql, params)
-        rows = await cursor.fetchall()
+        async with self._interrupted_on_cancel(conn, sql):
+            cursor = await conn.execute(sql, params)
+            rows = await cursor.fetchall()
         return rows, cursor.description if describe else None
 
     async def stream(self, conn, sql, params, chunk, query):
         """`fetchmany` on sqlite's own incremental cursor; it streams anything, RETURNING included."""
-        cursor = await conn.execute(sql, params)
+        async with self._interrupted_on_cancel(conn, sql):
+            cursor = await conn.execute(sql, params)
         try:
             description = cursor.description
-            while True:
+            async with self._interrupted_on_cancel(conn, sql):
                 rows = await cursor.fetchmany(chunk)
+            yield rows, description
+            while True:
+                async with self._interrupted_on_cancel(conn, sql):
+                    rows = await cursor.fetchmany(chunk)
                 if not rows:
                     return
                 yield rows, description
@@ -197,11 +232,12 @@ class SqliteDriver(Driver):
             await cursor.close()
 
     async def execute(self, conn, sql, params):
-        cursor = await conn.execute(sql, params or ())  # unclosed — see fetch()
-        if cursor.description is not None:
-            # Core's implicit RETURNING of a generated key: nobody reads it here,
-            # and sqlite refuses to commit past an unread row.
-            await cursor.fetchall()
+        async with self._interrupted_on_cancel(conn, sql):
+            cursor = await conn.execute(sql, params or ())  # unclosed — see fetch()
+            if cursor.description is not None:
+                # Core's implicit RETURNING of a generated key: nobody reads it here,
+                # and sqlite refuses to commit past an unread row.
+                await cursor.fetchall()
         return cursor.rowcount
 
     async def execute_many(self, conn, sql, params):
@@ -261,6 +297,10 @@ class AsyncpgDriver(Driver):
     def type_codes(description):
         return [attribute.type.oid for attribute in description]
 
+    @staticmethod
+    def column_names(description):
+        return [attribute.name for attribute in description]
+
     async def enter_transaction(self, sa_conn):
         """Start the asyncpg transaction SQLAlchemy's `begin()` only promised.
 
@@ -311,10 +351,9 @@ class AsyncpgDriver(Driver):
         async with conn.driver_connection.transaction():
             prepared, attributes = await self._prepare(conn, sql)
             cursor = await prepared.cursor(*params)
-            while True:
-                rows = await cursor.fetch(chunk)
-                if not rows:
-                    return
+            rows = await cursor.fetch(chunk)
+            yield rows, attributes
+            while rows := await cursor.fetch(chunk):
                 yield rows, attributes
 
     async def copy_in(self, conn, table, schema, columns, records):
@@ -403,13 +442,18 @@ class PsycopgDriver(Driver):
     def type_codes(description):
         return description
 
+    @staticmethod
+    def column_names(description):
+        return description.names
+
     async def fetch(self, conn, sql, params, describe):
         """The description is the result's type OIDs: `cursor.description` builds a
-        `Column` per field, which costs far more and holds nothing else needed.
+        `Column` per field, which costs far more, so it is read only for the names
+        `describe` asks for.
         """
         cursor = await conn.execute(sql, params)
         rows = await cursor.fetchall()
-        return rows, _type_oids(cursor)
+        return rows, _type_oids(cursor, describe)
 
     async def stream(self, conn, sql, params, chunk, query):
         """A named (server-side) cursor; the unnamed one reads every row into the client
@@ -424,10 +468,9 @@ class PsycopgDriver(Driver):
             )
         async with conn.cursor(name=f"rowform_stream_{next(_STREAM_NAMES)}") as cursor:
             await cursor.execute(sql, params)
-            while True:
-                rows = await cursor.fetchmany(chunk)
-                if not rows:
-                    return
+            rows = await cursor.fetchmany(chunk)
+            yield rows, _type_oids(cursor, query.needs_names)
+            while rows := await cursor.fetchmany(chunk):
                 yield rows, _type_oids(cursor)
 
     async def copy_in(self, conn, table, schema, columns, records):
@@ -465,9 +508,20 @@ class PsycopgDriver(Driver):
         return conn.pipeline()
 
 
-def _type_oids(cursor: Any) -> list[int]:
+class _Described(list[int]):
+    """Type OIDs, with the column names beside them when they were asked for."""
+
+    __slots__ = ("names",)
+
+
+def _type_oids(cursor: Any, names: bool = False) -> list[int]:
     result = cursor.pgresult
-    return [result.ftype(i) for i in range(result.nfields)]
+    oids = [result.ftype(i) for i in range(result.nfields)]
+    if not names:
+        return oids
+    described = _Described(oids)
+    described.names = [column.name for column in cursor.description]
+    return described
 
 
 #: Keyed by `dialect.driver`, the name after the `+` in the URL.

@@ -52,6 +52,16 @@ PG_DSN = os.environ.get(
 )
 
 
+#: Scales every generated test's example count: 1 on a PR, more where time is
+#: cheaper (the weekly canary). Hypothesis profiles cannot do this: a test's own
+#: `@settings(max_examples=...)` overrides the profile.
+HYPOTHESIS_SCALE = int(os.environ.get("ROWFORM_HYPOTHESIS_SCALE", "1"))
+
+
+def examples(count: int) -> int:
+    return count * HYPOTHESIS_SCALE
+
+
 #: One statement cache per driver for the whole run; see `shared_verified_cache`.
 _QUERIES: dict[tuple[str, str], OrderedDict] = {}
 
@@ -60,6 +70,12 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "own_cache: this test asserts on the statement cache, so it gets its own"
     )
+
+
+def pytest_sessionstart(session):
+    # mutmut runs the suite in-process, then forks each mutant's run from it: a
+    # statement cached by the earlier run would skip the code the mutant changed.
+    _QUERIES.clear()
 
 
 @pytest.fixture(autouse=True)

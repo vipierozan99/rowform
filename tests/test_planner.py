@@ -9,8 +9,11 @@ the same statements end to end against real rows.
 
 from __future__ import annotations
 
+import pytest
 import sqlalchemy as sa
 from conftest import Author, Book, Tag
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.sql.expression import Join
 
 import rowform as rf
 
@@ -109,6 +112,19 @@ class TestNullability:
         )
         assert [e[3] for e in p.entities] == [False, True, False]
 
+    def test_a_join_nested_on_the_right_is_looked_inside(self):
+        books, tags = Book.__table__, Tag.__table__
+        inner_outer = Author.__table__.join(books.outerjoin(tags))
+        outer_inner = Author.__table__.outerjoin(books.join(tags))
+        full_inner = Author.__table__.join(books.join(tags), full=True)
+        for joined, nullable in [
+            (inner_outer, [False, False, True]),
+            (outer_inner, [False, True, True]),
+            (full_inner, [True, True, True]),
+        ]:
+            p = rf.plan(sa.select(Author, Book, Tag).select_from(joined))
+            assert [e[3] for e in p.entities] == nullable
+
 
 class TestAliases:
     def test_a_self_join_hydrates_both_sides_as_models(self):
@@ -194,3 +210,46 @@ def test_plan_repr_names_its_entities():
     p = rf.plan(sa.select(Author, Book).outerjoin(Book))
     assert "Author" in repr(p)
     assert "Book|None" in repr(p)
+
+
+def _shape(from_clause):
+    """What the planner reads of a FROM entry: its joins' outer/full flags and leaves.
+    A `.join()` builds a new `Join` per compile, so identity is compared only at
+    the leaves."""
+    if isinstance(from_clause, Join):
+        return (from_clause.isouter, from_clause.full, _shape(from_clause.left),
+                _shape(from_clause.right))
+    return id(from_clause)
+
+
+_declared = rf.alias(Author, of=sa.select(Author).cte("recent"))
+_other = rf.alias(Author)
+
+
+@pytest.mark.parametrize("dialect", [sqlite.dialect(), postgresql.dialect()], ids=["sqlite", "pg"])
+@pytest.mark.parametrize(
+    "statement",
+    [
+        sa.select(Author),
+        sa.select(Author, Book).join(Book),
+        sa.select(Author, Book).outerjoin(Book),
+        sa.select(Author, Book).join(Book, full=True),
+        sa.select(Author, Book, Tag).select_from(Author).outerjoin(Book).join(Tag),
+        sa.select(Author).select_from(sa.join(Author.__table__, Book.__table__)),
+        sa.select(Author, _other).outerjoin(_other, Author.id < _other.id),
+        sa.select(Author, _declared).join(_declared, Author.id == _declared.id),
+        sa.select(Author.id, Book.id),
+        sa.select(Author.id).where(Author.id.in_(sa.select(Book.author_id))),
+        sa.select(Author).correlate(Book),
+        sa.select(sa.literal(1)),
+    ],
+)
+def test_the_compiled_from_list_is_get_final_froms(statement, dialect):
+    """`plan(stmt, compiled)` reads `compiled.compile_state.froms` (SQLAlchemy-
+    private) where `get_final_froms()` would compile again without a dialect. For a
+    top-level SELECT, nothing correlates, so the two lists are the same."""
+    compiled = statement.compile(dialect=dialect)
+    assert [_shape(f) for f in compiled.compile_state.froms] == [
+        _shape(f) for f in statement.get_final_froms()
+    ]
+    assert repr(rf.plan(statement, compiled)) == repr(rf.plan(statement))

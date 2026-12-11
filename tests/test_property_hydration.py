@@ -30,7 +30,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import sqlite_db
+from conftest import examples, sqlite_db
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.orm import Mapped
@@ -42,6 +42,20 @@ from rowform import mapped_column
 class Shade(enum.Enum):
     DIM = "dim"
     BRIGHT = "bright"
+
+
+class Lowered(sa.types.TypeDecorator):
+    """An application's own type, processed both ways: skipping its processor
+    shows as a change of case."""
+
+    impl = sa.String
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return None if value is None else value.lower()
+
+    def process_result_value(self, value, dialect):
+        return None if value is None else value.upper()
 
 
 class Base(rowform.Base):
@@ -77,6 +91,7 @@ class Sample(Base):
     maybe_decimal: Mapped[decimal.Decimal | None] = mapped_column(sa.Numeric(12, 3))
     maybe_uuid: Mapped[uuid.UUID | None]
     maybe_shade: Mapped[Shade | None] = mapped_column(sa.Enum(Shade, name="prop_shade2"))
+    a_lowered: Mapped[str] = mapped_column(Lowered)
 
 
 # sqlite rejects a NUL inside TEXT, and surrogates are not encodable — neither is
@@ -87,12 +102,12 @@ TEXT = st.text(
 )
 
 VALUES: dict[str, st.SearchStrategy[Any]] = {
-    "an_int": st.integers(min_value=-(2**40), max_value=2**40),
+    "an_int": st.integers(min_value=-(2**63), max_value=2**63 - 1),
     "a_str": TEXT,
     "a_bool": st.booleans(),
-    # NaN and infinity are not about hydration, and NaN would break the equality
-    # the whole comparison rests on.
-    "a_float": st.floats(allow_nan=False, allow_infinity=False, width=32),
+    # No NaN: sqlite stores it as NULL, which this NOT NULL column refuses.
+    # `test_property_pg_types.py` has it.
+    "a_float": st.floats(allow_nan=False),
     "a_decimal": st.decimals(
         min_value=decimal.Decimal("-99999.999"),
         max_value=decimal.Decimal("99999.999"),
@@ -109,6 +124,7 @@ VALUES: dict[str, st.SearchStrategy[Any]] = {
     "a_json": st.dictionaries(TEXT, st.integers(min_value=-1000, max_value=1000), max_size=4),
     "a_bytes": st.binary(max_size=40),
     "a_shade": st.sampled_from(Shade),
+    "a_lowered": TEXT,
 }
 VALUES |= {
     "maybe_int": st.none() | VALUES["an_int"],
@@ -180,7 +196,7 @@ def assert_same(got: Any, expected: Any) -> None:
     assert type(got) is type(expected), f"{type(got)} is not {type(expected)}"
 
 
-@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=examples(60), deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(values=rows, names=projections)
 def test_scalar_projections_match_core(sample_db, values, names):
     """Any subset of columns, in any order, at any arity: same values, same types."""
@@ -201,7 +217,7 @@ def test_scalar_projections_match_core(sample_db, values, names):
             assert_same(got, expected)
 
 
-@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=examples(40), deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(values=rows)
 def test_whole_entity_matches_core(sample_db, values):
     """`select(Sample)` hydrates a model whose every field equals the value Core
@@ -216,7 +232,7 @@ def test_whole_entity_matches_core(sample_db, values):
         assert_same(getattr(instance, column.key), expected)
 
 
-@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=examples(40), deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(values=rows, names=projections)
 def test_a_model_beside_scalars_matches_core(sample_db, values, names):
     """The mixed case, where the planner has to decide where the model's run of
@@ -237,7 +253,7 @@ def test_a_model_beside_scalars_matches_core(sample_db, values, names):
         assert_same(got, expected)
 
 
-@settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=examples(30), deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(values=rows, names=projections)
 def test_streaming_matches_core_too(sample_db, values, names):
     """`fetch_iter` hydrates chunk by chunk, so it gets the same oracle."""

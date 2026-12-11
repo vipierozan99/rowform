@@ -711,6 +711,11 @@ class Engine:
                 conn._enter()
                 try:
                     yield conn
+                except asyncio.CancelledError:
+                    # A write the driver left running: interrupting it rolls the
+                    # transaction back, which the rollback on the way out expects.
+                    await self.driver.on_cancelled(self.driver.native(dbapi_conn))
+                    raise
                 finally:
                     conn._exit()
 
@@ -810,7 +815,10 @@ class Engine:
         async with acquire() as conn:
             # Timed from here: the observer's contract is the driver round trip.
             start = perf_counter() if observer is not None else 0.0
-            rows, description = await self._fetch(conn, sql, bound, query._hydrate is None)
+            rows, description = await self._fetch(
+                conn, sql, bound, query._hydrate is None or query.needs_names
+            )
+        self._name_columns(query, description)
         hydrate = (
             query._hydrate
             if description is None
@@ -859,6 +867,7 @@ class Engine:
                     conn, batch.replaced_statement, batch.replaced_parameters, True
                 )
                 codes = self.driver.type_codes(description)
+                self._name_columns(query, description)
                 context.description = [(None, code) for code in codes]
                 self._observe(
                     observer, batch.replaced_statement, start, len(context.fetched), status
@@ -916,11 +925,16 @@ class Engine:
             ) as batches:
                 async for rows, description in batches:
                     hydrate = query.hydrator(self.dialect, description, self.driver.type_codes)
+                    self._name_columns(query, description)
                     total += len(rows)
                     yield hydrate(rows)
             self._observe(observer, sql, start, total, status)
 
         return chunks
+
+    def _name_columns(self, query: CoreQuery[Any], description: Any) -> None:
+        if query.needs_names and description is not None:
+            query.name_columns(self.driver.column_names(description))
 
     def _around(self, sql: str) -> AbstractContextManager[Any]:
         around = self.around

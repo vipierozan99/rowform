@@ -12,7 +12,9 @@ import warnings
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Base, Book, Tag, engine_at, sqlite_url
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped
 
 import rowform as rf
@@ -151,6 +153,12 @@ class TestFetchAll:
         assert await engine.fetch_one(sa.select(sa.func.count()).select_from(Author)) == 4
         assert await engine.fetch_one(sa.select(Author.name).where(Author.id == 1)) == "ada"
 
+    async def test_a_write_without_returning_has_no_result_metadata(self, engine):
+        query = engine.prepare(sa.insert(Tag.__table__))
+        assert query.returns_rows is False
+        with pytest.raises(rf.PlanError, match="returns no rows"):
+            _ = query.result_metadata
+
     async def test_a_write_without_returning_is_refused(self, engine):
         with pytest.raises(ValueError, match="produces no rows"):
             await engine.fetch_all(sa.delete(Tag.__table__))
@@ -192,6 +200,34 @@ class TestStatementMatrix:
         by_author = {a.name: b for a, b in rows}
         assert by_author["dan"] is None
         assert by_author["carol"].title == "typography"
+
+    async def test_an_outer_join_nested_on_the_right_yields_none(self, engine):
+        """`a JOIN (b LEFT JOIN c)` keeps its parentheses as a grouping around the
+        inner join, which the planner has to look inside."""
+        tagged = Book.__table__.outerjoin(Tag.__table__)
+        rows = await engine.fetch_all(
+            sa.select(Author, Book, Tag)
+            .select_from(Author.__table__.join(tagged))
+            .order_by(Book.id)
+        )
+        assert [(b.title, t if t is None else t.label) for _a, b, t in rows] == [
+            ("structures", "classic"),
+            ("algorithms", None),
+            ("compilers", "classic"),
+            ("typography", None),
+        ]
+        assert [t is None for _a, _b, t in rows] == [False, True, False, True]
+        rows = await engine.fetch_all(
+            sa.select(Author, Book, Tag)
+            .select_from(Author.__table__.outerjoin(Book.__table__.join(Tag.__table__)))
+            .order_by(Author.id, Book.id)
+        )
+        assert [(a.name, b is None, t is None) for a, b, t in rows] == [
+            ("ada", False, False),
+            ("brian", False, False),
+            ("carol", True, True),
+            ("dan", True, True),
+        ]
 
     async def test_three_way_join(self, engine):
         rows = await engine.fetch_all(
@@ -255,9 +291,10 @@ class TestStatementMatrix:
         assert rows == [AdaBook(id=10, title="structures"), AdaBook(id=11, title="algorithms")]
 
     async def test_a_text_column_keeps_its_slot(self, engine):
-        """`selected_columns` leaves a bare `text()` out; the driver does not."""
+        """`selected_columns` leaves a bare `text()` out; the driver does not. A
+        compound's columns are its first select's, whatever the others hold."""
         first = sa.select(sa.text("'a'"), Author.id).where(Author.id == 1)
-        second = sa.select(sa.text("'b'"), Author.id).where(Author.id == 2)
+        second = sa.select(sa.literal_column("'b'"), Author.id).where(Author.id == 2)
         assert await engine.fetch_all(first) == [("a", 1)]
         assert await engine.fetch_all(first.union_all(second).order_by(sa.text("2"))) == [
             ("a", 1),
@@ -307,6 +344,39 @@ class TestStatementMatrix:
         assert [a.name for a in rows] == ["ada"]
 
 
+class _ShoutedName(sa.sql.expression.ColumnElement[str]):
+    """An element with no generic compilation: only the dialects below render it."""
+
+    type = sa.String()
+    inherit_cache = True
+
+
+@compiles(_ShoutedName, "sqlite")
+@compiles(_ShoutedName, "postgresql")
+def _render_shouted_name(element, compiler, **kw):
+    return "upper(t_authors.name)"
+
+
+class TestDialectOnlyConstructs:
+    """What only the engine's dialect can render. Core runs these; planning one
+    must not need any other compiler."""
+
+    async def test_an_element_compiled_for_this_dialect_only(self, engine):
+        statement = sa.select(Author.id, _ShoutedName()).select_from(Author).where(Author.id == 1)
+        for _ in range(2):  # a miss, then a hit that `verify_cache` checks
+            assert await engine.fetch_all(statement) == [(1, "ADA")]
+            assert (await engine.execute(statement)).all() == [(1, "ADA")]
+        assert "String" in repr(engine.prepare(statement))
+
+    async def test_a_postgres_array_slice(self, engine):
+        if engine.dialect.name == "sqlite":
+            pytest.skip("sqlite has no ARRAY")
+        statement = sa.select(postgresql.array([1, 2, 3])[1:2], Author.id).where(Author.id == 1)
+        for _ in range(2):
+            assert await engine.fetch_all(statement) == [([1, 2], 1)]
+        assert "ARRAY" in repr(engine.prepare(statement))
+
+
 class TestWrites:
     async def test_insert_and_read_back(self, engine):
         await engine.execute(
@@ -339,6 +409,14 @@ class TestWrites:
         )
         assert isinstance(rows[0], Author)
         assert (rows[0].name, rows[0].active) == ("frank", False)
+
+    async def test_a_text_column_keeps_its_slot_in_returning(self, engine):
+        rows = await engine.fetch_all(
+            sa.insert(Author.__table__)
+            .values(id=91, name="frank", active=False)
+            .returning(Author.id, sa.text("'x'"))
+        )
+        assert rows == [(91, "x")]
 
     async def test_an_unscoped_write_is_committed_not_merely_visible(self, engine):
         """Read back through a second engine: the pool that wrote would still see a
@@ -418,6 +496,17 @@ async def stamped(engine):
     await engine.drop_all(_STAMPED_METADATA)
 
 
+#: A key whose SQL default Core runs ahead of the INSERT, since without RETURNING
+#: there is no other way to learn it.
+PRE_EXECUTED = sa.Table(
+    "t_pre_executed",
+    sa.MetaData(),
+    sa.Column("id", sa.Integer, primary_key=True, default=sa.text("7")),
+    sa.Column("name", sa.String),
+    implicit_returning=False,
+)
+
+
 class TestColumnDefaults:
     """Python-side `default=`/`onupdate=` are filled at execute time by Core's
     execution context; rowform binds the compiled parameters itself, so it has to
@@ -435,6 +524,11 @@ class TestColumnDefaults:
         await stamped.execute(sa.insert(STAMPED).values(id=2, name="b"), {"doubled": 0})
         rows = (await stamped.execute(sa.select(STAMPED).order_by(STAMPED.c.id))).all()
         assert [(r.version, r.doubled) for r in rows] == [(5, 2), (1, 0)]
+
+    async def test_a_supplied_value_leaves_the_later_defaults_to_run(self, stamped):
+        await stamped.execute(sa.insert(STAMPED).values(id=2, name="b"), {"version": 5})
+        row = (await stamped.execute(sa.select(STAMPED))).one()
+        assert (row.version, row.doubled) == (5, 4)
 
     async def test_parameters_that_omit_a_column_get_its_default(self, stamped):
         """Core compiles `insert(table)` with the caller's keys; so does rowform, once
@@ -474,6 +568,19 @@ class TestColumnDefaults:
         async with stamped.begin() as conn:
             (row,) = (await conn.execute(stmt, {"key": 1, "name": "b"})).all()
         assert (row.name, row.version) == ("b", 2)
+
+    async def test_a_default_only_the_database_can_run_is_refused(self, engine):
+        """Core runs `SELECT 7` first and binds the answer; rowform does not make a
+        round trip the caller did not write, so it says so instead of sending NULL."""
+        await engine.drop_all(PRE_EXECUTED.metadata)
+        await engine.create_all(PRE_EXECUTED.metadata)
+        try:
+            with pytest.raises(rf.UnsupportedError, match="cannot fill client-side"):
+                await engine.execute(sa.insert(PRE_EXECUTED).values(name="a"))
+            await engine.execute(sa.insert(PRE_EXECUTED).values(id=1, name="a"))
+            assert await engine.fetch_all(sa.select(PRE_EXECUTED.c.id)) == [1]
+        finally:
+            await engine.drop_all(PRE_EXECUTED.metadata)
 
     async def test_an_update_gets_its_onupdate(self, stamped):
         await stamped.execute(sa.insert(STAMPED).values(id=1, name="a"))

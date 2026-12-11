@@ -189,3 +189,16 @@ class TestBothPostgresDrivers:
             for mine, theirs in zip(got, expected, strict=True):
                 for column in Wide.__table__.columns:
                     assert getattr(mine, column.key) == getattr(theirs, column.key), column.key
+
+    @pytest.mark.parametrize("engine_factory", ["asyncpg", "psycopg"])
+    async def test_a_rejected_copy_raises_as_a_statement_would(self, pg_dsn, engine_factory):
+        """SQLAlchemy's exception class for the server's error, naming the COPY, and
+        nothing loaded: COPY is one statement."""
+        async with engine_at(pg_url(pg_dsn, engine_factory)) as db:
+            await seed(db)
+            rows = [{"id": 90, "name": "x", "active": True}, {"id": 1, "name": "dup", "active": True}]
+            with pytest.raises(sa.exc.IntegrityError, match="COPY t_authors") as raised:
+                await db.copy_in(Author.__table__, rows)
+            assert raised.value.statement == "COPY t_authors (id, name, active)"
+            assert await db.fetch_all(sa.select(Author.id).where(Author.id == 90)) == []
+

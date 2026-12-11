@@ -12,8 +12,10 @@ clean connection. **sqlite stalled the pool every time.** aiosqlite runs each
 statement in a worker thread, and cancelling the awaiting task does not stop that
 thread, so the connection went back to the pool with the abandoned statement
 still running — the next borrower queued behind work nobody wanted, which looks
-exactly like a leak. `SqliteDriver.on_cancelled` now interrupts it, from
-`Engine._checkout`'s `except CancelledError` while the scope unwinds.
+exactly like a leak. The sqlite driver now interrupts a read where the cancellation
+lands, before any rollback — rowform's or SQLAlchemy's — queues behind it; a write
+inside a transaction is left to `begin()`, because interrupting it rolls the whole
+transaction back, and inside a savepoint it waits, as under Core.
 
 That measurement predates the move onto SQLAlchemy's pool, so these tests are
 what carry the claim now rather than the note above: the pool being SQLAlchemy's
@@ -27,11 +29,12 @@ slower, so the suite does not pay for this.
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, seed, sqlite_db
+from conftest import Author, Tag, seed, sqlite_db
 
 # A statement that is still running a quarter of a second in. sqlite has no
 # sleep, so a recursive CTE counts instead; `.columns()` makes it something the
@@ -48,10 +51,14 @@ def slow_for(engine) -> Any:
 
 
 async def cancel_after(coro_factory, delay: float = 0.25) -> None:
-    """Start `coro_factory()`, cancel it once it is genuinely in flight."""
+    """Start `coro_factory()`, cancel it once it is genuinely in flight, and require it
+    to unwind promptly: a task that takes the statement's whole run to finish
+    cancelling holds its connection all that while."""
     task = asyncio.create_task(coro_factory())
     await asyncio.sleep(delay)
     task.cancel()
+    done, _ = await asyncio.wait([task], timeout=5)
+    assert done, "the cancelled task was still unwinding 5s later"
     with pytest.raises(asyncio.CancelledError):
         await task
 
@@ -122,6 +129,25 @@ class TestThePoolSurvives:
         await cancel_after(in_transaction)
         await assert_usable(engine, names)
 
+    async def test_a_cancellation_inside_a_savepoint(self, engine, names):
+        """The savepoint's rollback is SQLAlchemy's, so the statement has to be
+        interrupted where the cancellation lands, not by a rowform scope."""
+
+        async def in_savepoint():
+            async with engine.begin() as conn, conn.begin_nested():
+                await conn.fetch_one(slow_for(engine))
+
+        await cancel_after(in_savepoint)
+        await assert_usable(engine, names)
+
+    async def test_a_cancellation_inside_sqlalchemys_own_transaction(self, engine, names):
+        async def bound():
+            async with engine.sa_engine.begin() as their, engine.connect(bind=their) as conn:
+                await conn.fetch_one(slow_for(engine))
+
+        await cancel_after(bound)
+        await assert_usable(engine, names)
+
     async def test_repeated_cancellations_do_not_drain_a_small_pool(self, sqlite_path):
         """The failing shape: with two connections, three abandoned statements
         used to be enough to stall everything that came after."""
@@ -131,6 +157,70 @@ class TestThePoolSurvives:
             for _ in range(3):
                 await cancel_after(lambda: db.fetch_one(SLOW_SQLITE))
                 await assert_usable(db, expected)
+
+
+#: SLOW_SQLITE's count, as a string for the driver and as a value in a write.
+SLOW_COUNT = (
+    "(WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 300000000)"
+    " SELECT count(*) FROM c)"
+)
+
+
+class TestEverySqliteCallIsInterrupted:
+    """Each way a statement reaches aiosqlite, cancelled where an unwinding rollback
+    would otherwise wait it out. A read is interrupted where it runs; a write is
+    interrupted by `begin()`, since sqlite takes the transaction with it."""
+
+    async def _cancelled(self, engine, scope, run):
+        names = [a.name for a in await engine.fetch_all(sa.select(Author).order_by(Author.id))]
+
+        async def cancelled():
+            async with scope(engine) as conn:
+                await run(conn)
+
+        await cancel_after(cancelled)
+        await assert_usable(engine, names)
+
+    async def test_a_stream_in_a_savepoint(self, sqlite_engine):
+        async def run(conn):
+            async for _ in await conn.stream(SLOW_SQLITE):
+                pass
+
+        await self._cancelled(sqlite_engine, _savepoint, run)
+
+    @pytest.mark.parametrize("quick", ["1", "1, 2"], ids=["first fetch", "later fetch"])
+    async def test_a_stream_between_chunks_in_a_savepoint(self, sqlite_engine, quick):
+        """The rows in `quick` come at once and the last after the whole count. sqlite
+        reads a row ahead, so with one row quick the cancellation lands in the first
+        fetch, with two in a later one; in neither in the execute."""
+        sql = (
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 300000000)"
+            " SELECT x FROM c WHERE x IN (QUICK, 300000000)"
+        )
+        rows = sa.text(sql.replace("QUICK", quick)).columns(sa.column("x"))
+
+        async def run(conn):
+            async for _ in await conn.stream(rows, chunk=1):
+                pass
+
+        await self._cancelled(sqlite_engine, _savepoint, run)
+
+    async def test_a_driver_sql_read_in_a_savepoint(self, sqlite_engine):
+        read = f"SELECT {SLOW_COUNT}"
+        await self._cancelled(sqlite_engine, _savepoint, lambda conn: conn.exec_driver_sql(read))
+
+    async def test_a_write_in_a_transaction(self, sqlite_engine):
+        insert = sa.text(f"INSERT INTO t_tags (id, book_id, label) SELECT :id, 10, {SLOW_COUNT}")
+        await self._cancelled(
+            sqlite_engine, lambda e: e.begin(), lambda conn: conn.execute(insert, {"id": 900})
+        )
+        assert await sqlite_engine.fetch_all(sa.select(Tag.id).where(Tag.id == 900)) == []
+
+
+@asynccontextmanager
+async def _savepoint(engine):
+    async with engine.begin() as conn, conn.begin_nested():
+        yield conn
 
 
 class TestTimeouts:

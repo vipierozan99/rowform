@@ -711,6 +711,46 @@ class TestGuards:
                 id: Mapped[int] = rf.mapped_column(primary_key=True)
 
 
+class TestDeclarationErrors:
+    def test_a_table_with_no_fields(self):
+        Scratch = make_base()
+
+        with pytest.raises(rf.DeclarationError, match="no Mapped\\[\\] fields"):
+
+            class Empty(Scratch):
+                __tablename__ = "empty"
+
+    def test_a_table_that_is_not_a_from_clause(self):
+        Scratch = make_base()
+
+        with pytest.raises(rf.DeclarationError, match="must be a FromClause.*not Select"):
+
+            class OverASelect(Scratch):
+                __tablename__ = "over_a_select"
+                __table__ = sa.select(Author.id)
+                id: Mapped[int]
+
+    def test_one_mapped_column_in_two_class_bodies(self):
+        """Allowed: each table gets its own copy, as a `Column` belongs to one."""
+        Scratch = make_base()
+        shared = rf.mapped_column(sa.String(5))
+
+        class First(Scratch):
+            __tablename__ = "first"
+            id: Mapped[int] = rf.mapped_column(primary_key=True)
+            code: Mapped[str] = shared
+
+        class Second(Scratch):
+            __tablename__ = "second"
+            id: Mapped[int] = rf.mapped_column(primary_key=True)
+            code: Mapped[str] = shared
+
+        first, second = First.__table__.c.code, Second.__table__.c.code
+        assert first is not second
+        assert first.table is First.__table__ and second.table is Second.__table__
+        assert second.type.length == 5 and not second.nullable
+
+
 class TestModelLookup:
     def test_a_table_knows_the_model_it_was_built_from(self):
         assert rf.model_for(Author.__table__) is Author
