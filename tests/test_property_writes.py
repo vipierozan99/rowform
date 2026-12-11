@@ -28,7 +28,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import engine_at, pg_url, sqlite_url
+from conftest import engine_at, examples, pg_url, sqlite_url
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.dialects import postgresql, sqlite
@@ -316,7 +316,7 @@ def url(request):
 # SQLAlchemy gives a multi-row VALUES no cache key, and rowform says so each time.
 @pytest.mark.filterwarnings("ignore::rowform.UncacheableStatementWarning")
 @settings(
-    max_examples=200,
+    max_examples=examples(200),
     deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture],
 )

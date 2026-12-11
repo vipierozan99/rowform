@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Book, Tag, engine_at, pg_url, seeded, sqlite_url
+from conftest import Author, Book, Tag, engine_at, examples, pg_url, seeded, sqlite_url
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.sql.elements import TextClause
@@ -267,7 +267,7 @@ def url(request):
 
 
 @settings(
-    max_examples=100,
+    max_examples=examples(100),
     deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture],
 )

@@ -30,7 +30,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import sqlite_db
+from conftest import examples, sqlite_db
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.orm import Mapped
@@ -196,7 +196,7 @@ def assert_same(got: Any, expected: Any) -> None:
     assert type(got) is type(expected), f"{type(got)} is not {type(expected)}"
 
 
-@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=examples(60), deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(values=rows, names=projections)
 def test_scalar_projections_match_core(sample_db, values, names):
     """Any subset of columns, in any order, at any arity: same values, same types."""
@@ -217,7 +217,7 @@ def test_scalar_projections_match_core(sample_db, values, names):
             assert_same(got, expected)
 
 
-@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=examples(40), deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(values=rows)
 def test_whole_entity_matches_core(sample_db, values):
     """`select(Sample)` hydrates a model whose every field equals the value Core
@@ -232,7 +232,7 @@ def test_whole_entity_matches_core(sample_db, values):
         assert_same(getattr(instance, column.key), expected)
 
 
-@settings(max_examples=40, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=examples(40), deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(values=rows, names=projections)
 def test_a_model_beside_scalars_matches_core(sample_db, values, names):
     """The mixed case, where the planner has to decide where the model's run of
@@ -253,7 +253,7 @@ def test_a_model_beside_scalars_matches_core(sample_db, values, names):
         assert_same(got, expected)
 
 
-@settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=examples(30), deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(values=rows, names=projections)
 def test_streaming_matches_core_too(sample_db, values, names):
     """`fetch_iter` hydrates chunk by chunk, so it gets the same oracle."""

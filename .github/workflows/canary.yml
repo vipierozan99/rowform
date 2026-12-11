@@ -75,7 +75,13 @@ jobs:
           print('SQLAlchemy under test:', sqlalchemy.__version__)
           " | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # Ten times the generated examples a PR runs: a weekly job can afford the
+      # search. A failure from a `test_property_*` or `test_stateful_*` module may
+      # be a case the PR runs never drew rather than SQLAlchemy's main;
+      # Hypothesis prints the case to replay it.
       - name: Test (incl. postgres)
+        env:
+          ROWFORM_HYPOTHESIS_SCALE: "10"
         run: just test . --pg-required
 
       # Typing drift is worth seeing but not worth crying wolf over: the exact

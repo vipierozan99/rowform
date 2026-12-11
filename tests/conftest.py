@@ -52,6 +52,16 @@ PG_DSN = os.environ.get(
 )
 
 
+#: Scales every generated test's example count: 1 on a PR, more where time is
+#: cheaper (the weekly canary). Hypothesis profiles cannot do this: a test's own
+#: `@settings(max_examples=...)` overrides the profile.
+HYPOTHESIS_SCALE = int(os.environ.get("ROWFORM_HYPOTHESIS_SCALE", "1"))
+
+
+def examples(count: int) -> int:
+    return count * HYPOTHESIS_SCALE
+
+
 #: One statement cache per driver for the whole run; see `shared_verified_cache`.
 _QUERIES: dict[tuple[str, str], OrderedDict] = {}
 
