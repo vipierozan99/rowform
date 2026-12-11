@@ -29,6 +29,13 @@ the same thing and is the oracle. A failure prints the case to replay.
 `ROWFORM_HYPOTHESIS_SCALE=10` multiplies every generated test's examples, as the
 weekly canary does.
 
+`just mutate` measures the tests rather than the code: mutmut changes `rowform/`
+one mutation at a time and reruns the tests that reach it (config in
+`pyproject.toml`; the engine matrix on sqlite, the postgres-only tests when a
+server is up). `uv run mutmut results` lists the mutations no test noticed,
+`uv run mutmut show <name>` shows one. It takes about an hour; run it by hand
+when the tests change shape, not in CI.
+
 Types are tested, not declared: `tests/typing/positive.py` uses `assert_type`,
 `tests/typing/negative.py` carries a `# pyright: ignore` on every line that must
 fail. Change both when you change a signature.

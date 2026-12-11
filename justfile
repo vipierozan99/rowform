@@ -15,6 +15,11 @@ test regex="." *args='':
 cov *args='':
     uv run pytest ./tests --cov --cov-report=term-missing {{ args }}
 
+# Mutation testing over `rowform` on sqlite (config in pyproject): a measure of the
+# suite, run by hand. `uv run mutmut results` lists the survivors afterwards.
+mutate *args='':
+    uv run mutmut run {{ args }}
+
 # Unified benchmark CLI. `just bench --help` lists every subcommand.
 bench *args='':
     uv run --all-groups python -m benchmarks {{ args }}

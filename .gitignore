@@ -11,3 +11,6 @@ dist/
 # bench results/runs/ are ephemeral; chosen artifacts are committed to a dated
 # bench/ branch instead, and indexed in docs/RUNS.md.
 benchmarks/results/runs/
+
+# mutmut
+mutants/

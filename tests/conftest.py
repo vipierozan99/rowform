@@ -72,6 +72,12 @@ def pytest_configure(config):
     )
 
 
+def pytest_sessionstart(session):
+    # mutmut runs the suite in-process, then forks each mutant's run from it: a
+    # statement cached by the earlier run would skip the code the mutant changed.
+    _QUERIES.clear()
+
+
 @pytest.fixture(autouse=True)
 def shared_verified_cache(request, monkeypatch):
     """Every engine a test builds verifies its cache hits (`verify_cache=True`) and

@@ -139,6 +139,7 @@ dev = [
     "basedpyright>=1.39.9",
     "coverage>=7.15.2",
     "hypothesis>=6.100",
+    "mutmut>=3.10.0",
     "orjson>=3.9",
     "psycopg-pool>=3.2",
     "psycopg[binary]>=3.1.9",
@@ -190,6 +191,25 @@ exclude_also = [
     "if TYPE_CHECKING:",
     "@overload",
     '^\s*\.\.\.$',
+]
+
+[tool.mutmut]
+# `just mutate`: a measure of the suite, run by hand, not in CI. The engine matrix
+# runs on sqlite alone (`-k`), for time; postgres-only tests whose names name no
+# driver run when a server is up.
+source_paths = ["rowform/"]
+# model.py's metaclass runs at import, where mutmut's trampolines break it before
+# any test can.
+do_not_mutate = ["rowform/model.py"]
+also_copy = ["pytest.ini", "benchmarks/"]
+# mutmut runs pytest again in the process that ran it first, which re-imports
+# conftest but not the test modules: their models are other objects than seed()'s,
+# so a test asserting a cache hit between the two (`own_cache`) cannot pass. The
+# deselected test checks a warning's frame, which mutmut's trampolines move.
+pytest_add_cli_args = [
+    "-m", "not postgres and not typing and not own_cache",
+    "-k", "not asyncpg and not psycopg",
+    "--deselect", "tests/test_observability.py::TestAStatementWithNoCacheKey::test_it_runs_warns_and_is_reported",
 ]
 
 [tool.ruff]
