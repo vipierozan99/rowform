@@ -15,7 +15,6 @@ from __future__ import annotations
 import contextvars
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
-from time import perf_counter
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from sqlalchemy import Select
@@ -23,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncResult, AsyncScalarResult
 
 from . import result as _result
 from .errors import ConfigurationError, EngineStateError, StatementError
-from .query import CoreQuery, _one_row
+from .query import CoreQuery, _one_row, _require_rows, _returns_rows, _statement
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -103,6 +102,8 @@ class Connection:
         return self.sa_connection.sync_connection.get_execution_options()  # pyright: ignore[reportOptionalMemberAccess]
 
     async def _autobegin(self) -> None:
+        """For the work rowform does on the driver connection itself (COPY, a
+        pipeline): Core begins for its own statements."""
         conn = self.sa_connection
         if self._owns and not conn.in_transaction():
             await conn.begin()
@@ -161,65 +162,33 @@ class Connection:
 
     # --- compatibility track -------------------------------------------------
 
-    async def execute(
-        self, statement: Any, parameters: Any = None, **params: Any
-    ) -> Result[Any]:
-        """Run `statement` and return a SQLAlchemy `Result`. `parameters` is a dict, or
-        a list of dicts for an executemany; `**params` is rowform's extension and
-        merges into it. A statement with no result set returns a closed `Result`.
-        """
-        return await self._execute_any(statement, parameters, params, None)
-
-    async def _execute_any(
-        self, statement: Any, parameters: Any, params: dict[str, Any], resolved: Any
-    ) -> Result[Any]:
-        """`execute()`, with the compiled query optionally already in hand so
-        `Engine.execute` does not compute the structural cache key twice.
+    async def execute(self, statement: Any, parameters: Any = None, **params: Any) -> Result[Any]:
+        """Run `statement` through Core and return a SQLAlchemy `Result`. `parameters`
+        is a dict, or a list of dicts for an executemany; `**params` is rowform's
+        extension and merges into it. A statement rowform does not plan (no rows, a
+        `text()`) returns Core's own `Result`.
         """
         engine = self._engine
-        await self._autobegin()
-        many = isinstance(parameters, (list, tuple))
-        if many and params:
-            raise StatementError(
-                "**params cannot be combined with a sequence of parameter sets; "
-                "each set is its own, so there is nothing for them to merge into. "
-                f"Put {', '.join(sorted(params))} in every dict instead."
-            )
-        if many and len(parameters) == 1:
-            # One set is a single execute, as in Core: its RETURNING comes back.
-            parameters, many = parameters[0], False
-        query, extracted, status, schema_map = (
-            resolved
-            if resolved is not None
-            else engine._query_for(
-                statement,
-                parameters if many else {**(parameters or {}), **params},
-                self._options(),
-            )
-        )
-        if many and parameters and query.returns_rows:
-            page_size = engine._option("insertmanyvalues_page_size", statement, self._options())
-            rows, hydrate = await engine._run_many(
-                query, parameters, self._pinned, extracted, status, schema_map, page_size
-            )
-            plan = query.entities
-            assert plan is not None  # returns_rows guarantees it
-            return _result.result_for(plan, query.result_metadata, hydrate(rows))
-        if many:
-            return _result.no_rows(
-                await self._execute_many(query, extracted, parameters, status, schema_map)
-            )
-        bound = {**(parameters or {}), **params}
-        if not query.returns_rows:
-            return _result.no_rows(
-                await self._execute(query, bound, extracted, status, schema_map)
-            )
-        rows, hydrate = await engine._run(
-            query, bound, self._pinned, extracted, status, schema_map
-        )
-        plan = query.entities
-        assert plan is not None  # returns_rows guarantees it
-        return _result.result_for(plan, query.result_metadata, hydrate(rows))
+        statement = _statement(statement)
+        if isinstance(parameters, (list, tuple)):
+            if params:
+                raise StatementError(
+                    "**params cannot be combined with a sequence of parameter sets; "
+                    "each set is its own, so there is nothing for them to merge into. "
+                    f"Put {', '.join(sorted(params))} in every dict instead."
+                )
+            if not parameters:
+                return _result.no_rows(None)
+        else:
+            parameters = {**(parameters or {}), **params} or None
+        result, run = await engine._execute(self.sa_connection, statement, parameters)
+        if not (result.returns_rows and _returns_rows(statement)):
+            engine._observe(run, None, result)
+            return result
+        shape = engine._shape(statement, result)
+        rows = result.all()
+        engine._observe(run, len(rows), result)
+        return _result.result_for(shape.plan, shape.metadata, shape.hydrate(rows))
 
     async def scalar(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
         return (await self.execute(statement, parameters, **params)).scalar()
@@ -232,23 +201,32 @@ class Connection:
     async def stream(
         self, statement: Any, parameters: Any = None, *, chunk: int = 1000, **params: Any
     ) -> AsyncResult[Any]:
-        """`AsyncResult` over a server-side cursor — `conn.stream()`, with rowform
-        hydrating each chunk. `chunk` is rowform's spelling of `yield_per`.
+        """`AsyncResult` over Core's stream, with rowform hydrating each chunk.
+        `chunk` is rowform's spelling of `yield_per`.
         """
         engine = self._engine
-        await self._autobegin()
-        bound = {**(parameters or {}), **params}
-        query, extracted, status, schema_map = engine._require_rows(
-            statement, bound, self._options()
-        )
-        plan = query.entities
-        assert plan is not None  # _require_rows guarantees it
-        chunks = engine._chunks(
-            query, bound, extracted, chunk, self._pinned, status, schema_map
-        )
-        if query.needs_names:
-            chunks = await _started(chunks)
-        return AsyncResult(_result.chunked_result(plan, query.result_metadata, chunks))
+        if chunk < 1:
+            raise ConfigurationError(f"chunk must be at least 1, got {chunk}")
+        statement = _require_rows(statement)
+        bound = {**(parameters or {}), **params} or None
+        result, run = await engine._execute(self.sa_connection, statement, bound, stream=chunk)
+        shape = engine._shape(statement, result)
+        total = 0
+
+        async def chunks(size: int | None) -> AsyncIterator[list[Any]]:
+            nonlocal total
+            # Not `size or chunk`: an explicit 0 must reach the guard.
+            wanted = size if size is not None else chunk
+            if wanted < 1:
+                raise ConfigurationError(f"chunk must be at least 1, got {wanted}")
+            try:
+                async for part in result.partitions(wanted):
+                    total += len(part)
+                    yield shape.hydrate(part)
+            finally:
+                engine._observe(run, total, result)
+
+        return AsyncResult(_result.chunked_result(shape.plan, shape.metadata, chunks))
 
     async def stream_scalars(
         self, statement: Any, parameters: Any = None, *, chunk: int = 1000, **params: Any
@@ -256,18 +234,16 @@ class Connection:
         return (await self.stream(statement, parameters, chunk=chunk, **params)).scalars()
 
     async def exec_driver_sql(self, sql: str, parameters: Any = None) -> Result[Any]:
-        """A literal string on the driver: no compilation, so no rows to hydrate."""
+        """A literal string, as `AsyncConnection.exec_driver_sql`."""
         engine = self._engine
-        await self._autobegin()
-        observer = engine.observer
-        start = perf_counter() if observer is not None else 0.0
-        with engine._around(sql):
-            try:
-                report = await engine.driver.execute(self._native, sql, parameters)
-            except engine.driver.errors as err:
-                raise engine._wrap(err, self._native, sql, parameters)
-        engine._observe(observer, sql, start, None)
-        return _result.no_rows(report)
+        run = _Run(engine)
+        token = _RUNNING.set(run)
+        try:
+            result = await self.sa_connection.exec_driver_sql(sql, parameters)
+        finally:
+            _RUNNING.reset(token)
+        engine._observe(run, None, result)
+        return result
 
     # --- hot track -----------------------------------------------------------
 
@@ -278,9 +254,7 @@ class Connection:
     async def fetch_all(self, statement: Select[R], **params: Any) -> list[R]: ...
 
     @overload
-    async def fetch_all(
-        self, statement: Select[R, R2], **params: Any
-    ) -> list[tuple[R, R2]]: ...
+    async def fetch_all(self, statement: Select[R, R2], **params: Any) -> list[tuple[R, R2]]: ...
 
     @overload
     async def fetch_all(
@@ -299,15 +273,7 @@ class Connection:
         """Hydrated rows, with no `Result` and no `Row` between them and you. One
         selected entity yields that entity; two or more yield a tuple (`planner.py`).
         """
-        engine = self._engine
-        await self._autobegin()
-        query, extracted, status, schema_map = engine._require_rows(
-            statement, params, self._options()
-        )
-        rows, hydrate = await engine._run(
-            query, params, self._pinned, extracted, status, schema_map
-        )
-        return hydrate(rows)
+        return await self._engine._fetch(self.sa_connection, _require_rows(statement), params)
 
     @overload
     async def fetch_one(self, statement: CoreQuery[R], **params: Any) -> R | None: ...
@@ -316,9 +282,7 @@ class Connection:
     async def fetch_one(self, statement: Select[R], **params: Any) -> R | None: ...
 
     @overload
-    async def fetch_one(
-        self, statement: Select[R, R2], **params: Any
-    ) -> tuple[R, R2] | None: ...
+    async def fetch_one(self, statement: Select[R, R2], **params: Any) -> tuple[R, R2] | None: ...
 
     @overload
     async def fetch_one(
@@ -375,46 +339,17 @@ class Connection:
     async def _fetch_iter(
         self, statement: Any, chunk: int, params: dict[str, Any]
     ) -> AsyncIterator[Any]:
-        """Autobegin, then delegate — so a scope that opens with a stream is in a
-        transaction and the `commit()` after it ends something.
-        """
-        await self._autobegin()
         async with aclosing(
-            self._engine._iterate(statement, chunk, params, self._pinned)
+            self._engine._iterate(statement, chunk, params, self.sa_connection)
         ) as rows:
             async for row in rows:
                 yield row
 
     async def execute_many(self, statement: Any, params: Sequence[dict[str, Any]]) -> Any:
-        """One compiled statement, many parameter sets, one round trip; the driver's own report."""
-        await self._autobegin()
-        query, extracted, status, schema_map = self._engine._query_for(
-            statement, params, self._options()
-        )
-        return await self._execute_many(query, extracted, params, status, schema_map)
-
-    async def _execute_many(
-        self,
-        query: Any,
-        extracted: Any,
-        params: Sequence[dict[str, Any]],
-        status: Any = None,
-        schema_map: Any = None,
-    ) -> Any:
-        """`execute_many` with the query already resolved; both entrances pass through here."""
+        """Core's executemany: one statement, many parameter sets. Its rowcount."""
         if not params:
             return None
-        engine = self._engine
-        sql, bound_sets, _ = query.bind_many(params, extracted, schema_map)
-        observer = engine.observer
-        start = perf_counter() if observer is not None else 0.0
-        with engine._around(sql):
-            try:
-                report = await engine.driver.execute_many(self._native, sql, bound_sets)
-            except engine.driver.errors as err:
-                raise engine._wrap(err, self._native, sql, bound_sets, multi=True)
-        engine._observe(observer, sql, start, None, status)
-        return report
+        return (await self.execute(statement, list(params))).rowcount  # pyright: ignore[reportAttributeAccessIssue]
 
     # --- extensions ----------------------------------------------------------
 
@@ -427,9 +362,7 @@ class Connection:
     ) -> int:
         """Bulk-load through the server's COPY path, on this connection."""
         await self._autobegin()
-        return await self._engine._copy_in(
-            self._native, table, rows, columns, self._options()
-        )
+        return await self._engine._copy_in(self._native, table, rows, columns, self._options())
 
     def pipeline(self) -> AbstractAsyncContextManager[Any]:
         """psycopg's pipeline mode: statements go out without waiting for each result.
@@ -449,65 +382,25 @@ class Connection:
         except engine.driver.errors as err:
             raise engine._wrap(err, self._native, None, None)
 
-    # --- plumbing ------------------------------------------------------------
-
-    async def _execute(
-        self,
-        query: Any,
-        params: dict[str, Any],
-        extracted: Any,
-        status: Any = None,
-        schema_map: Any = None,
-    ) -> Any:
-        engine = self._engine
-        sql, bound = query.bind(params, extracted, schema_map)
-        observer = engine.observer
-        start = perf_counter() if observer is not None else 0.0
-        with engine._around(sql):
-            try:
-                report = await engine.driver.execute(self._native, sql, bound)
-            except engine.driver.errors as err:
-                raise engine._wrap(err, self._native, sql, bound)
-        engine._observe(observer, sql, start, None, status)
-        return report
-
-    def _pinned(self) -> AbstractAsyncContextManager[Any]:
-        """Stands in for the engine's pool checkout, handing back this scope's connection."""
-        return _Held(self._native)
-
     def __repr__(self) -> str:
         state = "bound" if not self._owns else "open"
         return f"<{type(self).__name__} {state}>"
 
 
-class _Held:
-    __slots__ = ("connection",)
+class _Run:
+    """One rowform statement going through Core, as its cursor events see it."""
 
-    def __init__(self, connection: Any):
-        self.connection = connection
+    __slots__ = ("around", "engine", "seconds", "sql", "start")
 
-    async def __aenter__(self) -> Any:
-        return self.connection
+    def __init__(self, engine: Any):
+        self.engine = engine
+        self.sql: str | None = None
+        self.seconds = 0.0
+        self.start = 0.0
+        self.around: Any = None
 
-    async def __aexit__(self, *exc: object) -> None:
-        return None
 
-
-async def _started(make_chunks: Any) -> Any:
-    """`make_chunks`, run as far as its first chunk: the keys of a bare `text()`
-    column are the driver's, known once the statement has run, as Core's stream has
-    by the time it returns. Later calls continue the same rows at the first's size.
-    """
-    rest = make_chunks(None)
-    first = [await anext(rest)]
-
-    async def chunks(size: int | None) -> AsyncIterator[list[Any]]:
-        if size is not None and size < 1:
-            raise ConfigurationError(f"chunk must be at least 1, got {size}")
-        while first:
-            yield first.pop()
-        async for rows in rest:
-            yield rows
-
-    return chunks
-
+#: The rowform statement this task is running, for the engine's cursor events.
+_RUNNING: contextvars.ContextVar[_Run | None] = contextvars.ContextVar(
+    "rowform_running", default=None
+)
