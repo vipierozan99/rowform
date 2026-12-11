@@ -110,10 +110,20 @@ unnoticed.
 
 ## 7. Search harder, measure test strength
 
-- [ ] A Hypothesis `ci` profile (today's counts) and a `deep` profile (10x),
-      selected by `HYPOTHESIS_PROFILE`; the weekly canary runs `deep`.
+- [x] `ROWFORM_HYPOTHESIS_SCALE` multiplies every generated test's examples (a
+      profile cannot: each test's own `max_examples` overrides it); the weekly
+      canary sets it to 10.
 - [ ] One mutation-testing run (mutmut) over `rowform/`; record the score and
       surviving mutants, fix the tests they point at. Not a CI job.
+
+## Found on the way
+
+- [x] A sqlite read cancelled inside `begin()` took the statement's whole run
+      to unwind (41s in `test_cancellation.py`): the scope's ROLLBACK queued
+      behind it in aiosqlite's thread before `_checkout` could interrupt it.
+      `begin()` interrupts first now; `cancel_after` requires a prompt unwind.
+      Not fixed, and the same in Core: a `begin_nested()` block cancelled on
+      sqlite waits the same way, in SQLAlchemy's own context manager.
 
 ## Stale docs (filled in as items land)
 

@@ -48,10 +48,14 @@ def slow_for(engine) -> Any:
 
 
 async def cancel_after(coro_factory, delay: float = 0.25) -> None:
-    """Start `coro_factory()`, cancel it once it is genuinely in flight."""
+    """Start `coro_factory()`, cancel it once it is genuinely in flight, and require it
+    to unwind promptly: a task that takes the statement's whole run to finish
+    cancelling holds its connection all that while."""
     task = asyncio.create_task(coro_factory())
     await asyncio.sleep(delay)
     task.cancel()
+    done, _ = await asyncio.wait([task], timeout=5)
+    assert done, "the cancelled task was still unwinding 5s later"
     with pytest.raises(asyncio.CancelledError):
         await task
 
