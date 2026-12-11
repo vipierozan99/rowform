@@ -421,3 +421,16 @@ class TestKeysMatchCore:
         async with engine.connect() as conn:
             result = await conn.execute(sa.select(Author, Book.id).join(Book))
         assert list(result.keys()) == ["Author", "id"]
+
+    async def test_a_scalar_after_two_entities(self, engine):
+        async with engine.connect() as conn:
+            result = await conn.execute(sa.select(Author, Book, Book.title).join(Book))
+        assert list(result.keys()) == ["Author", "Book", "title"]
+
+    async def test_a_bare_text_column_is_keyed_by_its_text(self, engine):
+        """The compiler has no result column for it, so none of its names line up;
+        Core keys it by the name the driver reports instead."""
+        async with engine.connect() as conn:
+            result = await conn.execute(sa.select(Author.id, sa.text("'x'")).where(Author.id == 1))
+        assert list(result.keys()) == ["id", "'x'"]
+        assert result.all() == [(1, "x")]

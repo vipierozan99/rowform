@@ -291,9 +291,10 @@ class TestStatementMatrix:
         assert rows == [AdaBook(id=10, title="structures"), AdaBook(id=11, title="algorithms")]
 
     async def test_a_text_column_keeps_its_slot(self, engine):
-        """`selected_columns` leaves a bare `text()` out; the driver does not."""
+        """`selected_columns` leaves a bare `text()` out; the driver does not. A
+        compound's columns are its first select's, whatever the others hold."""
         first = sa.select(sa.text("'a'"), Author.id).where(Author.id == 1)
-        second = sa.select(sa.text("'b'"), Author.id).where(Author.id == 2)
+        second = sa.select(sa.literal_column("'b'"), Author.id).where(Author.id == 2)
         assert await engine.fetch_all(first) == [("a", 1)]
         assert await engine.fetch_all(first.union_all(second).order_by(sa.text("2"))) == [
             ("a", 1),
@@ -409,6 +410,14 @@ class TestWrites:
         assert isinstance(rows[0], Author)
         assert (rows[0].name, rows[0].active) == ("frank", False)
 
+    async def test_a_text_column_keeps_its_slot_in_returning(self, engine):
+        rows = await engine.fetch_all(
+            sa.insert(Author.__table__)
+            .values(id=91, name="frank", active=False)
+            .returning(Author.id, sa.text("'x'"))
+        )
+        assert rows == [(91, "x")]
+
     async def test_an_unscoped_write_is_committed_not_merely_visible(self, engine):
         """Read back through a second engine: the pool that wrote would still see a
         write psycopg's release-time rollback discards."""
@@ -515,6 +524,11 @@ class TestColumnDefaults:
         await stamped.execute(sa.insert(STAMPED).values(id=2, name="b"), {"doubled": 0})
         rows = (await stamped.execute(sa.select(STAMPED).order_by(STAMPED.c.id))).all()
         assert [(r.version, r.doubled) for r in rows] == [(5, 2), (1, 0)]
+
+    async def test_a_supplied_value_leaves_the_later_defaults_to_run(self, stamped):
+        await stamped.execute(sa.insert(STAMPED).values(id=2, name="b"), {"version": 5})
+        row = (await stamped.execute(sa.select(STAMPED))).one()
+        assert (row.version, row.doubled) == (5, 4)
 
     async def test_parameters_that_omit_a_column_get_its_default(self, stamped):
         """Core compiles `insert(table)` with the caller's keys; so does rowform, once
