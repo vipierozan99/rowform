@@ -21,8 +21,8 @@ from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncResult, AsyncScalarResult
 
 from . import result as _result
-from .errors import ConfigurationError, EngineStateError, StatementError
-from .query import CoreQuery, _one_row, _require_rows, _returns_rows
+from .errors import ConfigurationError, EngineStateError, StatementError, UnsupportedError
+from .query import CoreQuery, _one_row, _require_rows, _returns_rows, _statement
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -57,6 +57,7 @@ class Connection:
         "_native",
         "_outer",
         "_owns",
+        "_pipelined",
         "_token",
         "connection",
         "sa_connection",
@@ -71,6 +72,7 @@ class Connection:
         owns: bool = True,
     ):
         self._engine = engine
+        self._pipelined = False
         self._defers_txn = engine.driver.defers_transaction
         #: SQLAlchemy's connection — what owns the transaction.
         self.sa_connection = sa_connection
@@ -169,6 +171,8 @@ class Connection:
         `text()`) returns Core's own `Result`.
         """
         engine = self._engine
+        if self._pipelined and _returns_rows(_statement(statement)):
+            self._refuse_rows_in_pipeline()
         if isinstance(parameters, (list, tuple)):
             if params:
                 raise StatementError(
@@ -207,6 +211,8 @@ class Connection:
         if chunk < 1:
             raise ConfigurationError(f"chunk must be at least 1, got {chunk}")
         statement = _require_rows(statement)
+        if self._pipelined:
+            self._refuse_rows_in_pipeline()
         bound = {**(parameters or {}), **params} or None
         result, run, statement = await engine._execute(
             self.sa_connection, statement, bound, stream=chunk
@@ -274,6 +280,8 @@ class Connection:
         """Hydrated rows, with no `Result` and no `Row` between them and you. One
         selected entity yields that entity; two or more yield a tuple (`planner.py`).
         """
+        if self._pipelined:
+            self._refuse_rows_in_pipeline()
         return await self._engine._fetch(self.sa_connection, _require_rows(statement), params)
 
     @overload
@@ -340,6 +348,8 @@ class Connection:
     async def _fetch_iter(
         self, statement: Any, chunk: int, params: dict[str, Any]
     ) -> AsyncIterator[Any]:
+        if self._pipelined:
+            self._refuse_rows_in_pipeline()
         async with aclosing(
             self._engine._iterate(statement, chunk, params, self.sa_connection)
         ) as rows:
@@ -379,9 +389,20 @@ class Connection:
         engine = self._engine
         try:
             async with pipeline as entered:
-                yield entered
+                self._pipelined = True
+                try:
+                    yield entered
+                finally:
+                    self._pipelined = False
         except engine.driver.errors as err:
             raise engine._wrap(err, None)
+
+    def _refuse_rows_in_pipeline(self) -> None:
+        raise UnsupportedError(
+            "a statement that returns rows cannot run inside a pipeline: Core reads "
+            "its result as it executes, and a pipelined statement has none until the "
+            "pipeline synchronises. Read after the `async with conn.pipeline()` block."
+        )
 
     def __repr__(self) -> str:
         state = "bound" if not self._owns else "open"
