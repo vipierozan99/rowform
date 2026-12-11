@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import CompoundSelect, FromClause, TextClause
+from sqlalchemy import CompoundSelect, FromClause, FromGrouping, TextClause
 from sqlalchemy.sql.expression import Join
 
 from .errors import PlanError
@@ -176,6 +176,7 @@ def _nullable_froms(stmt: Any, compiled: Any) -> set[int]:
         return marked
 
     def leaves(clause: Any, into: set[int]) -> None:
+        clause = _ungrouped(clause)
         if isinstance(clause, Join):
             leaves(clause.left, into)
             leaves(clause.right, into)
@@ -183,6 +184,7 @@ def _nullable_froms(stmt: Any, compiled: Any) -> set[int]:
             into.add(id(clause))
 
     def walk(clause: Any) -> None:
+        clause = _ungrouped(clause)
         if not isinstance(clause, Join):
             return
         walk(clause.left)
@@ -196,3 +198,11 @@ def _nullable_froms(stmt: Any, compiled: Any) -> set[int]:
     for from_clause in froms:
         walk(from_clause)
     return marked
+
+
+def _ungrouped(clause: Any) -> Any:
+    """A join nested on the right, `a JOIN (b JOIN c)`, arrives in the parentheses
+    SQLAlchemy renders around it."""
+    while isinstance(clause, FromGrouping):
+        clause = clause.element
+    return clause

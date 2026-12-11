@@ -201,6 +201,34 @@ class TestStatementMatrix:
         assert by_author["dan"] is None
         assert by_author["carol"].title == "typography"
 
+    async def test_an_outer_join_nested_on_the_right_yields_none(self, engine):
+        """`a JOIN (b LEFT JOIN c)` keeps its parentheses as a grouping around the
+        inner join, which the planner has to look inside."""
+        tagged = Book.__table__.outerjoin(Tag.__table__)
+        rows = await engine.fetch_all(
+            sa.select(Author, Book, Tag)
+            .select_from(Author.__table__.join(tagged))
+            .order_by(Book.id)
+        )
+        assert [(b.title, t if t is None else t.label) for _a, b, t in rows] == [
+            ("structures", "classic"),
+            ("algorithms", None),
+            ("compilers", "classic"),
+            ("typography", None),
+        ]
+        assert [t is None for _a, _b, t in rows] == [False, True, False, True]
+        rows = await engine.fetch_all(
+            sa.select(Author, Book, Tag)
+            .select_from(Author.__table__.outerjoin(Book.__table__.join(Tag.__table__)))
+            .order_by(Author.id, Book.id)
+        )
+        assert [(a.name, b is None, t is None) for a, b, t in rows] == [
+            ("ada", False, False),
+            ("brian", False, False),
+            ("carol", True, True),
+            ("dan", True, True),
+        ]
+
     async def test_three_way_join(self, engine):
         rows = await engine.fetch_all(
             sa.select(Author, Book, Tag).select_from(Author).join(Book).join(Tag)

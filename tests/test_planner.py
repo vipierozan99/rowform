@@ -112,6 +112,19 @@ class TestNullability:
         )
         assert [e[3] for e in p.entities] == [False, True, False]
 
+    def test_a_join_nested_on_the_right_is_looked_inside(self):
+        books, tags = Book.__table__, Tag.__table__
+        inner_outer = Author.__table__.join(books.outerjoin(tags))
+        outer_inner = Author.__table__.outerjoin(books.join(tags))
+        full_inner = Author.__table__.join(books.join(tags), full=True)
+        for joined, nullable in [
+            (inner_outer, [False, False, True]),
+            (outer_inner, [False, True, True]),
+            (full_inner, [True, True, True]),
+        ]:
+            p = rf.plan(sa.select(Author, Book, Tag).select_from(joined))
+            assert [e[3] for e in p.entities] == nullable
+
 
 class TestAliases:
     def test_a_self_join_hydrates_both_sides_as_models(self):
