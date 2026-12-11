@@ -709,7 +709,7 @@ class _Shape:
 
     def __init__(self, statement: Any, compiled: Any, keys: list[str]):
         self.plan = plan(statement, compiled)
-        self.hydrate = compile_hydrator(self.plan, None, [None] * len(keys))
+        self.hydrate = compile_hydrator(self.plan, len(keys))
         self.metadata = SimpleResultMetaData(keys_for(self.plan, keys))
 
 

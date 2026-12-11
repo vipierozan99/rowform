@@ -11,7 +11,10 @@ Subclass it to make your own base, which carries the `MetaData` that
 `create_all()` and Alembic point at. A subclass **with** `__tablename__` builds an
 `sa.Table` and a dataclass; one **without** is a mixin whose `Mapped[]` fields
 become columns on everything below it, inherited-first. Class keywords
-(`frozen=`, `kw_only=`, `slots=`) reach `dataclasses.dataclass`.
+(`frozen=`, `kw_only=`, `slots=`) reach `dataclasses.dataclass`. A row read from the
+database is built without calling `__init__`: every selected field is set as the
+dataclass's own `__init__` would set it, so `__post_init__` does not run and an
+`init=False` field is filled too.
 
 ```python
 class Base(rf.Base):
@@ -445,7 +448,6 @@ SQLAlchemy (see [Disconnects](#disconnects) and the Errors note below it).
 |---|---|
 | `rf.CoreQuery` | one statement compiled for one dialect: `.statement`, `.sql`, `.returns_rows`, `.is_select`, `.entities`; it runs as `.statement` |
 | `rf.plan(statement, compiled=None) -> Plan` | what the rows mean, from the statement compiled for its dialect when given (without it the FROM list is found by a dialect-less compile, which refuses what only a dialect renders): a from clause selected whole is a model, anything else a scalar (a bare `text()` included); a hand-listed full column list stays scalars. `Plan.wrap` is true at two or more entities |
-| `rf.compile_hydrator(plan, dialect, coltypes)` | the generated `rows -> list` function; source on `__source__`; `PlanError` if the column counts disagree. `dialect=None` takes rows already decoded, as Core's are |
-| `rf.result_processor(column, dialect, coltype)` | the dialect-adapted type's decoder, or `None` for a bare store |
+| `rf.compile_hydrator(plan, width)` | the generated `rows -> list` function over rows Core has decoded; source on `__source__`; `PlanError` if `width` is not the plan's column count |
 | `rf.Driver` / `rf.driver_for(dialect)` | what differs per driver once Core runs every statement: `configure` (the sqlite recipe), `autocommit` (a one-shot read's execution options; sqlite only), `on_cancelled` (interrupting sqlite), `copy_in`, `pipeline`, and `errors`/`translate` for SQLAlchemy-compatible errors from those two; each takes `native(dbapi_connection)`, the driver connection (on asyncpg, SQLAlchemy's adapter around it) |
 | `rf.__version__` | single-sourced into the package metadata |

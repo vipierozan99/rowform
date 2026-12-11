@@ -16,7 +16,7 @@
 `db.connect(bind=session)` reads inside an existing session's transaction.
 """
 
-from .compile import compile_hydrator, result_processor
+from .compile import compile_hydrator
 from .connection import Connection, active_connection
 from .drivers import Driver, driver_for
 from .engine import Around, Engine, Observer
@@ -70,7 +70,6 @@ __all__ = [
     "mapped_column",
     "model_for",
     "plan",
-    "result_processor",
     "view",
     "views",
 ]

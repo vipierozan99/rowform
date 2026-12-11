@@ -16,7 +16,6 @@ from __future__ import annotations
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Base, engine_at, sqlite_url
-from sqlalchemy.dialects.sqlite import aiosqlite
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import Mapped
 
@@ -175,9 +174,8 @@ class TestPlanError:
         """The mis-assignment guard: two planned columns, one described, so
         hydrating would write the wrong field."""
         statement = sa.select(Author.id, Author.name)
-        dialect = aiosqlite.dialect()
         with pytest.raises(rowform.PlanError, match="refusing to hydrate"):
-            rowform.compile_hydrator(rowform.plan(statement), dialect, [None])
+            rowform.compile_hydrator(rowform.plan(statement), 1)
 
 
 # --------------------------------------------------------------------------
