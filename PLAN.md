@@ -45,10 +45,13 @@ HSTORE, MONEY or a `TypeDecorator` against Core. All match today (probed on both
 drivers). The value strategies also skip NaN/±inf floats, 64-bit ints and
 timezone-aware datetimes.
 
-- [ ] A postgres-type equivalence test, generated values, both drivers, whole
+- [x] A postgres-type equivalence test, generated values, both drivers, whole
       entity and single-column projections (including element access).
-- [ ] Widen the sqlite value strategies: NaN/±inf, 64-bit ints, a
+- [x] Widen the sqlite value strategies: NaN/±inf, 64-bit ints, a
       `TypeDecorator` column.
+- [x] Found on the way: `Plan.__repr__` compiled a column with no dialect, and
+      `verify_cache` compared plans by that repr, so a cache hit on an ARRAY
+      slice failed under verification.
 
 ## 3. `verify_cache`'s own failure branches
 

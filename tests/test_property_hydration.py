@@ -44,6 +44,20 @@ class Shade(enum.Enum):
     BRIGHT = "bright"
 
 
+class Lowered(sa.types.TypeDecorator):
+    """An application's own type, processed both ways: skipping its processor
+    shows as a change of case."""
+
+    impl = sa.String
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return None if value is None else value.lower()
+
+    def process_result_value(self, value, dialect):
+        return None if value is None else value.upper()
+
+
 class Base(rowform.Base):
     metadata = sa.MetaData()
 
@@ -77,6 +91,7 @@ class Sample(Base):
     maybe_decimal: Mapped[decimal.Decimal | None] = mapped_column(sa.Numeric(12, 3))
     maybe_uuid: Mapped[uuid.UUID | None]
     maybe_shade: Mapped[Shade | None] = mapped_column(sa.Enum(Shade, name="prop_shade2"))
+    a_lowered: Mapped[str] = mapped_column(Lowered)
 
 
 # sqlite rejects a NUL inside TEXT, and surrogates are not encodable — neither is
@@ -87,12 +102,12 @@ TEXT = st.text(
 )
 
 VALUES: dict[str, st.SearchStrategy[Any]] = {
-    "an_int": st.integers(min_value=-(2**40), max_value=2**40),
+    "an_int": st.integers(min_value=-(2**63), max_value=2**63 - 1),
     "a_str": TEXT,
     "a_bool": st.booleans(),
-    # NaN and infinity are not about hydration, and NaN would break the equality
-    # the whole comparison rests on.
-    "a_float": st.floats(allow_nan=False, allow_infinity=False, width=32),
+    # No NaN: sqlite stores it as NULL, which this NOT NULL column refuses.
+    # `test_property_pg_types.py` has it.
+    "a_float": st.floats(allow_nan=False),
     "a_decimal": st.decimals(
         min_value=decimal.Decimal("-99999.999"),
         max_value=decimal.Decimal("99999.999"),
@@ -109,6 +124,7 @@ VALUES: dict[str, st.SearchStrategy[Any]] = {
     "a_json": st.dictionaries(TEXT, st.integers(min_value=-1000, max_value=1000), max_size=4),
     "a_bytes": st.binary(max_size=40),
     "a_shade": st.sampled_from(Shade),
+    "a_lowered": TEXT,
 }
 VALUES |= {
     "maybe_int": st.none() | VALUES["an_int"],
