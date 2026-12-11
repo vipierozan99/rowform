@@ -95,8 +95,6 @@ def shared_verified_cache(request, monkeypatch):
     def shared(self, engine, **kwargs):
         init(self, engine, **kwargs)
         self._verify = True
-        key = (self.dialect.name, self.dialect.driver)
-        self._queries = _QUERIES.setdefault(key, self._queries)
 
     monkeypatch.setattr(rf.Engine, "__init__", shared)
 

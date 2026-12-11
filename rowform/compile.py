@@ -44,8 +44,9 @@ def compile_hydrator(plan: Plan, dialect: Any, coltypes: list[Any]) -> Any:
             f"mis-assign fields"
         )
 
+    # No dialect: the rows come from Core's `Result`, already decoded.
     processors = [
-        result_processor(column, dialect, coltype)
+        None if dialect is None else result_processor(column, dialect, coltype)
         for column, coltype in zip(plan.columns, coltypes)
     ]
 

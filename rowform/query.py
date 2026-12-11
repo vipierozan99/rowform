@@ -104,9 +104,7 @@ class CoreQuery(Generic[R]):
             compiled.post_compile_params or compiled.literal_execute_params
         )
         self._prefetch = _prefetch_defaults(compiled)
-        self._plan: Plan | None = (
-            plan(statement, compiled) if _returns_rows(statement) else None
-        )
+        self._plan: Plan | None = plan(statement, compiled) if _returns_rows(statement) else None
         self._hydrate: Any = None
         self._codes: Any = None
         self._described: Any = None
@@ -175,10 +173,13 @@ class CoreQuery(Generic[R]):
         values = self._values(params, extracted)
         if self._expanding:
             state = compiled._process_parameters_for_postcompile(values)
-            sql, bound = state.statement, self._shape(
-                state.parameters,
-                {**compiled._bind_processors, **state.processors},
-                tuple(state.positiontup or ()),
+            sql, bound = (
+                state.statement,
+                self._shape(
+                    state.parameters,
+                    {**compiled._bind_processors, **state.processors},
+                    tuple(state.positiontup or ()),
+                ),
             )
         else:
             sql, bound = self.sql, self._shape(values, compiled._bind_processors, self._keys)
@@ -218,7 +219,9 @@ class CoreQuery(Generic[R]):
             params or None, extracted_parameters=literals, escape_names=False
         )
         if self._prefetch:
-            _fill_defaults(self._compiled, self._prefetch, values, (params or {}) if given is None else given)
+            _fill_defaults(
+                self._compiled, self._prefetch, values, (params or {}) if given is None else given
+            )
         return values
 
     def bind_many(
@@ -253,8 +256,7 @@ class CoreQuery(Generic[R]):
     def _shape(self, values: dict[str, Any], processors: Any, keys: tuple[str, ...]) -> Any:
         if self._positional:
             return tuple(
-                processors[key](values[key]) if key in processors else values[key]
-                for key in keys
+                processors[key](values[key]) if key in processors else values[key] for key in keys
             )
         escaped = self._compiled.escaped_bind_names
         return {
@@ -352,4 +354,22 @@ def _one_row(statement: Any) -> Any:
     """
     if isinstance(statement, Select) and statement._limit_clause is None:
         return statement.limit(1)
+    return statement
+
+
+def _statement(statement: Any) -> Any:
+    """A prepared `CoreQuery` runs as the statement it was compiled from."""
+    if isinstance(statement, CoreQuery):
+        return statement._compiled.statement
+    return statement
+
+
+def _require_rows(statement: Any) -> Any:
+    statement = _statement(statement)
+    if not _returns_rows(statement):
+        raise StatementError(
+            "this statement produces no rows; hydrating it would return [] and "
+            "look like 'nothing matched'. Use execute() for it, or add "
+            "returning(...)."
+        )
     return statement

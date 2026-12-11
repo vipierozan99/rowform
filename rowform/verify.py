@@ -14,14 +14,22 @@ from typing import Any
 from sqlalchemy.types import TypeEngine
 
 from .errors import CacheMismatchError
-from .query import CoreQuery
+from .planner import plan
 
 
-def verify(cached: CoreQuery[Any], fresh: CoreQuery[Any], cache_key: Any) -> None:
-    """Raise unless `cached`, given this statement's literals, is what `fresh` (this
-    statement, compiled on its own) would run and return.
+def verify(held: Any, held_plan: Any, statement: Any) -> None:
+    """Raise unless `held`, the compiled statement Core's cache answered `statement`
+    with, given this statement's literals, is what `statement` compiled on its own
+    would run and return.
     """
-    held, own = cached._compiled, fresh._compiled
+    cache_key = statement._generate_cache_key()
+    options: dict[str, Any] = {
+        "column_keys": held.column_keys,
+        "for_executemany": held.for_executemany,
+    }
+    if held.schema_translate_map:
+        options["schema_translate_map"] = held.schema_translate_map
+    own = statement.compile(dialect=held.dialect, **options)
     if held.string != own.string:
         _mismatch(own, f"the cached SQL is\n{held.string}")
     # `_check=False`: a `bindparam()` with no value yet is the call's to supply.
@@ -42,8 +50,9 @@ def verify(cached: CoreQuery[Any], fresh: CoreQuery[Any], cache_key: Any) -> Non
         difference = _type_difference(theirs_column.type, ours_column.type)
         if difference is not None:
             _mismatch(own, f"the type of column {ours_column.keyname!r} differs in {difference}")
-    if _shape(cached.entities) != _shape(fresh.entities):
-        _mismatch(own, f"the cached rows are {cached.entities!r}, not {fresh.entities!r}")
+    own_plan = plan(statement, own)
+    if _shape(held_plan) != _shape(own_plan):
+        _mismatch(own, f"the cached rows are {held_plan!r}, not {own_plan!r}")
 
 
 def _shape(plan: Any) -> list[tuple[Any, ...]] | None:

@@ -19,19 +19,19 @@ from sqlalchemy.engine.result import (
 )
 from sqlalchemy.util import await_only
 
+from .errors import PlanError
 from .planner import Plan
 
 
-def keys_for(plan: Plan, compiled: Any, driver_names: list[str] | None = None) -> list[str]:
+def keys_for(plan: Plan, names: list[str]) -> list[str]:
     """Column labels for one statement's rows: a model by its class name, as the ORM
-    does; a scalar by the name Core gives it, the compiler's result column (`id_1`
-    for a repeated `id`, `anon_1` for an unnamed expression). `_result_columns` is
-    SQLAlchemy-private. A bare `text()` has no compiled name; Core takes the driver's
-    (`driver_names`), and its text stands in until a run has reported them.
+    does; a scalar by Core's own key for it (`names`, its `Result.keys()`).
     """
-    names = [column.keyname for column in compiled._result_columns]
     if len(names) != len(plan.columns):
-        names = [None] * len(plan.columns)
+        raise PlanError(
+            f"the statement plans {len(plan.columns)} columns but Core returned "
+            f"{len(names)}; refusing to hydrate rather than mis-assign fields"
+        )
     keys: list[str] = []
     offset = 0
     for entity in plan.entities:
@@ -39,7 +39,7 @@ def keys_for(plan: Plan, compiled: Any, driver_names: list[str] | None = None) -
             keys.append(entity[1].__name__)
             offset += len(entity[2])
             continue
-        name = names[offset] or (driver_names[offset] if driver_names else str(entity[1]))
+        name = names[offset]
         # The compiler deduplicates against a model's columns too, which the row
         # does not show: `select(Author, Book.id)` keeps `id`, as the ORM does.
         own = getattr(entity[1], "key", None)

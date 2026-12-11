@@ -48,9 +48,7 @@ _M = TypeVar("_M")
 # with it present, and must not build twice.
 _BUILT = "__rowform_built__"
 
-_RESERVED = frozenset(
-    {"metadata", "registry", "type_annotation_map", "__table__", "__tablename__"}
-)
+_RESERVED = frozenset({"metadata", "registry", "type_annotation_map", "__table__", "__tablename__"})
 
 #: `Mapped[<key>]` -> column type; extend with `type_annotation_map` on your Base.
 DEFAULT_TYPE_MAP: dict[Any, sa.types.TypeEngine[Any]] = {
@@ -283,8 +281,7 @@ class ModelMeta(type):
             return type.__getattribute__(cls, "__table__")
         except AttributeError:
             raise DeclarationError(
-                f"{cls.__name__} is abstract (no __tablename__), so it has no table "
-                f"to select from"
+                f"{cls.__name__} is abstract (no __tablename__), so it has no table to select from"
             ) from None
 
 
@@ -555,9 +552,7 @@ def alias(model: type[_M], name: str | None = None, *, of: Any = None) -> type[_
         source = table.alias(name)
     else:
         if name is not None:
-            raise DeclarationError(
-            "pass a name to .subquery()/.cte() itself, not to alias(of=...)"
-        )
+            raise DeclarationError("pass a name to .subquery()/.cte() itself, not to alias(of=...)")
         source = of
         _require_exact_columns(model, source)
         setattr(source, MODEL_ATTR, model)
