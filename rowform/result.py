@@ -50,19 +50,6 @@ def keys_for(plan: Plan, names: list[str]) -> list[str]:
     return keys
 
 
-def rowcount_of(report: Any) -> int:
-    """The driver's report of a write as an int; asyncpg's status tag is parsed as
-    SQLAlchemy's own dialect parses it, and `-1` means "not known".
-    """
-    if isinstance(report, int):
-        return report
-    if isinstance(report, str):
-        tail = report.rsplit(" ", 1)[-1]
-        if tail.isdigit():
-            return int(tail)
-    return -1
-
-
 class _Result(IteratorResult):
     """`IteratorResult` plus `rowcount` and `returns_rows`, which a `CursorResult` carries."""
 
@@ -129,8 +116,8 @@ def result_for(plan: Plan, metadata: Any, hydrated: list[Any]) -> _Result:
     )
 
 
-def no_rows(report: Any) -> _NoRows:
-    return _NoRows(rowcount_of(report))
+def no_rows() -> _NoRows:
+    return _NoRows()
 
 
 def chunked_result(
