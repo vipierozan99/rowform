@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, seed, sqlite_db
+from conftest import Author, Base, seed, sqlite_db
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import Mapped
 from sqlalchemy.sql.expression import ColumnClause
 
 import rowform as rf
@@ -79,15 +80,38 @@ class Prefixed(sa.types.TypeDecorator):
         return f"{self.marker}{value}"
 
 
+class Holding(sa.types.TypeDecorator):
+    """State that is a type in one instance and not in another."""
+
+    impl = sa.String
+    cache_ok = True
+
+    def __init__(self, held: object):
+        super().__init__()
+        self.kept = held
+
+
+class Wrapped(sa.types.TypeDecorator):
+    """A piece of SQLAlchemy kept ahead of the state that differs."""
+
+    impl = sa.String
+    cache_ok = True
+
+    def __init__(self, label: str):
+        super().__init__()
+        self.functions = sa.func
+        self.marker = label
+
+
 class TestWhatItCatches:
     async def test_state_a_compile_hook_reads(self, db):
         assert await db.fetch_all(sa.select(Shifted(1)).select_from(Author.__table__).limit(1)) == [2]
-        with pytest.raises(rf.CacheMismatchError, match=r"\(id \+ 5\)"):
+        with pytest.raises(rf.CacheMismatchError, match=r"the cached SQL is\nSELECT \(id \+ 1\)"):
             await db.fetch_all(sa.select(Shifted(5)).select_from(Author.__table__).limit(1))
 
     async def test_a_bind_parameter_created_while_compiling(self, db):
         assert await db.fetch_all(sa.select(Bound(1))) == [1]
-        with pytest.raises(rf.CacheMismatchError, match="bound"):
+        with pytest.raises(rf.CacheMismatchError, match="'bound' would be sent as 1, not 2"):
             await db.fetch_all(sa.select(Bound(2)))
 
     async def test_type_state_that_decides_a_bound_value(self, db):
@@ -184,6 +208,25 @@ class TestHowItReports:
         with pytest.raises(rf.CacheMismatchError, match="Unequatable"):
             await db.fetch_all(names("a"))
 
+    async def test_a_type_against_a_value(self, db):
+        def names(held: object) -> sa.Select:
+            return sa.select(sa.type_coerce(Author.name, Holding(held))).where(Author.id == 1)
+
+        assert await db.fetch_all(names(sa.Integer())) == ["ada"]
+        with pytest.raises(rf.CacheMismatchError, match=r"`kept`: Integer\(\) against None"):
+            await db.fetch_all(names(None))
+        with pytest.raises(rf.CacheMismatchError, match=r"`kept`: None against Integer\(\)"):
+            await db.fetch_all(names(None).where(Author.id > 0))
+            await db.fetch_all(names(sa.Integer()).where(Author.id > 0))
+
+    async def test_sqlalchemys_own_state_is_passed_over_not_stopped_at(self, db):
+        def names(label: str) -> sa.Select:
+            return sa.select(sa.type_coerce(Author.name, Wrapped(label))).where(Author.id == 1)
+
+        assert await db.fetch_all(names("a")) == ["ada"]
+        with pytest.raises(rf.CacheMismatchError, match="`marker`: 'a' against 'b'"):
+            await db.fetch_all(names("b"))
+
     def test_rows_planned_another_way(self):
         """The plan is in the engine's key (`models_selected`), so only a direct call
         reaches this: two statements with one SQL whose rows mean different things."""
@@ -196,6 +239,17 @@ class TestHowItReports:
         assert cached.sql == fresh.sql
         with pytest.raises(rf.CacheMismatchError, match="cached rows"):
             verify(cached, fresh, declared._generate_cache_key())
+
+        class Writer(Base):
+            __table__ = sa.select(Author).subquery("s")
+            id: Mapped[int]
+            name: Mapped[str]
+            active: Mapped[bool]
+
+        other = CoreQuery(sa.select(Writer), dialect)
+        assert other.sql == fresh.sql
+        with pytest.raises(rf.CacheMismatchError, match="cached rows are <Plan Writer \\(unwrapped\\)>"):
+            verify(other, fresh, declared._generate_cache_key())
 
 
 class TestWhatItLeavesAlone:

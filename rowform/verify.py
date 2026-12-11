@@ -81,7 +81,7 @@ def _type_difference(held: Any, own: Any) -> str | None:
         if isinstance(a, TypeEngine) and isinstance(b, TypeEngine):
             if (inner := _type_difference(a, b)) is not None:
                 return f"{name}.{inner}"
-        elif type(a).__module__.startswith("sqlalchemy."):
+        elif type(a) is type(b) and type(a).__module__.startswith("sqlalchemy."):
             # SQLAlchemy's own per-instance machinery (a comparator container),
             # memoised on the type; never equal and never the application's state.
             continue
