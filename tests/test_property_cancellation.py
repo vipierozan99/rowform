@@ -176,7 +176,13 @@ async def _scenario(url: str, ops: list[tuple[Any, ...]], at: int, after: bool) 
 
         task = asyncio.create_task(workload())
         try:
-            await asyncio.wait([task])
+            # Bounded, since Hypothesis's deadline is off: a cancellation that hangs
+            # its cleanup fails here rather than stalling the run.
+            done, _ = await asyncio.wait([task], timeout=30)
+            if not done:
+                task.cancel()
+                await asyncio.wait([task], timeout=5)
+                pytest.fail(f"the workload did not finish within 30s of a cancel at {at}")
         finally:
             undo()
         reached = len(calls)
@@ -192,7 +198,11 @@ async def _scenario(url: str, ops: list[tuple[Any, ...]], at: int, after: bool) 
         state = dict(SEEDED)
         for op in ops[: started[-1]] if cancelled else ops:
             state = _applied(state, op)
-        if cancelled:
+        if cancelled and ops[started[-1]][0] in ("begin", "connect"):
+            # No driver call inside a scope comes after its commit, so a cancelled
+            # scope must have rolled back.
+            assert left == state, (left, state)
+        elif cancelled:
             assert left in (state, _applied(state, ops[started[-1]])), (left, state)
         else:
             assert left == state
