@@ -389,8 +389,9 @@ gives `[Row(User,)]` and `fetch_all()` gives `[User]`. At two or more they agree
 repeated `id` is `id`, `id_1`, an unnamed expression `anon_1`, `func.count()`
 `count_1`. A whole model is keyed by its class name, and a column beside it keeps its
 own name even where Core's would be suffixed against the model's columns. A bare
-`text()` column is keyed by its text, where Core takes the name the driver reports
-(`?column?` on postgres, `one` for `text("1 AS one")`). A NULL in a single selected column is a row
+`text()` column, which the compiler cannot name, takes the name the driver reports,
+as in Core (`?column?` on postgres, `one` for `text("1 AS one")`); a `stream()` of
+such a statement runs to its first chunk before it returns, to learn it. A NULL in a single selected column is a row
 like any other: `one()` gives `(None,)`, `scalar_one()` gives `None`.
 
 ### `rf.active_connection() -> Connection | None`

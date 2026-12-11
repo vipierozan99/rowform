@@ -63,6 +63,12 @@ class Driver(ABC):
         """The DBAPI type code of each column `fetch`/`stream` described."""
         return [column[1] for column in description]
 
+    @staticmethod
+    def column_names(description: Any) -> list[str]:
+        """The name of each column `fetch` described with `describe`, or `stream`
+        for a query that `needs_names`."""
+        return [column[0] for column in description]
+
     async def enter_transaction(self, sa_conn: Any) -> None:
         """Put the driver connection inside the transaction SQLAlchemy opened on
         `sa_conn`. Default: nothing — it already is, except on asyncpg.
@@ -109,7 +115,8 @@ class Driver(ABC):
     def stream(
         self, conn: Any, sql: str, params: Any, chunk: int, query: CoreQuery[Any]
     ) -> AsyncGenerator[tuple[Any, Any], None]:
-        """Yield `(rows, description)` per chunk, incrementally from the server."""
+        """Yield `(rows, description)` per chunk, incrementally from the server; the
+        first even when empty, so an empty result still reports its columns."""
 
     @abstractmethod
     async def execute(self, conn: Any, sql: str, params: Any) -> Any: ...
@@ -188,10 +195,9 @@ class SqliteDriver(Driver):
         cursor = await conn.execute(sql, params)
         try:
             description = cursor.description
-            while True:
-                rows = await cursor.fetchmany(chunk)
-                if not rows:
-                    return
+            rows = await cursor.fetchmany(chunk)
+            yield rows, description
+            while rows := await cursor.fetchmany(chunk):
                 yield rows, description
         finally:
             await cursor.close()
@@ -261,6 +267,10 @@ class AsyncpgDriver(Driver):
     def type_codes(description):
         return [attribute.type.oid for attribute in description]
 
+    @staticmethod
+    def column_names(description):
+        return [attribute.name for attribute in description]
+
     async def enter_transaction(self, sa_conn):
         """Start the asyncpg transaction SQLAlchemy's `begin()` only promised.
 
@@ -311,10 +321,9 @@ class AsyncpgDriver(Driver):
         async with conn.driver_connection.transaction():
             prepared, attributes = await self._prepare(conn, sql)
             cursor = await prepared.cursor(*params)
-            while True:
-                rows = await cursor.fetch(chunk)
-                if not rows:
-                    return
+            rows = await cursor.fetch(chunk)
+            yield rows, attributes
+            while rows := await cursor.fetch(chunk):
                 yield rows, attributes
 
     async def copy_in(self, conn, table, schema, columns, records):
@@ -403,13 +412,18 @@ class PsycopgDriver(Driver):
     def type_codes(description):
         return description
 
+    @staticmethod
+    def column_names(description):
+        return description.names
+
     async def fetch(self, conn, sql, params, describe):
         """The description is the result's type OIDs: `cursor.description` builds a
-        `Column` per field, which costs far more and holds nothing else needed.
+        `Column` per field, which costs far more, so it is read only for the names
+        `describe` asks for.
         """
         cursor = await conn.execute(sql, params)
         rows = await cursor.fetchall()
-        return rows, _type_oids(cursor)
+        return rows, _type_oids(cursor, describe)
 
     async def stream(self, conn, sql, params, chunk, query):
         """A named (server-side) cursor; the unnamed one reads every row into the client
@@ -424,10 +438,9 @@ class PsycopgDriver(Driver):
             )
         async with conn.cursor(name=f"rowform_stream_{next(_STREAM_NAMES)}") as cursor:
             await cursor.execute(sql, params)
-            while True:
-                rows = await cursor.fetchmany(chunk)
-                if not rows:
-                    return
+            rows = await cursor.fetchmany(chunk)
+            yield rows, _type_oids(cursor, query.needs_names)
+            while rows := await cursor.fetchmany(chunk):
                 yield rows, _type_oids(cursor)
 
     async def copy_in(self, conn, table, schema, columns, records):
@@ -465,9 +478,20 @@ class PsycopgDriver(Driver):
         return conn.pipeline()
 
 
-def _type_oids(cursor: Any) -> list[int]:
+class _Described(list[int]):
+    """Type OIDs, with the column names beside them when they were asked for."""
+
+    __slots__ = ("names",)
+
+
+def _type_oids(cursor: Any, names: bool = False) -> list[int]:
     result = cursor.pgresult
-    return [result.ftype(i) for i in range(result.nfields)]
+    oids = [result.ftype(i) for i in range(result.nfields)]
+    if not names:
+        return oids
+    described = _Described(oids)
+    described.names = [column.name for column in cursor.description]
+    return described
 
 
 #: Keyed by `dialect.driver`, the name after the `+` in the URL.

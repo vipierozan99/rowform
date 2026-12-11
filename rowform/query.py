@@ -39,6 +39,7 @@ class CoreQuery(Generic[R]):
         "_hydrate",
         "_keys",
         "_metadata",
+        "_names",
         "_plan",
         "_positional",
         "_prefetch",
@@ -48,6 +49,7 @@ class CoreQuery(Generic[R]):
         "_writes",
         "dialect",
         "is_select",
+        "needs_names",
         "sql",
     )
 
@@ -109,6 +111,13 @@ class CoreQuery(Generic[R]):
         self._codes: Any = None
         self._described: Any = None
         self._metadata: Any = None
+        self._names: list[str] | None = None
+        #: A result column the compiler has no name for (a bare `text()`), which
+        #: `result_metadata` keys by the driver's name, as Core does; the engine
+        #: learns it from the first run that reports it.
+        self.needs_names: bool = self._plan is not None and any(
+            column.keyname is None for column in compiled._result_columns
+        )
         #: A SELECT, as opposed to a write with RETURNING; decides commit and streaming.
         self.is_select: bool = bool(getattr(statement, "is_select", False))
         _LOG.debug("compiled: %s", self.sql)
@@ -128,10 +137,15 @@ class CoreQuery(Generic[R]):
 
             if self._plan is None:
                 raise PlanError("this statement returns no rows; it has no result metadata")
-            metadata = self._metadata = SimpleResultMetaData(
-                keys_for(self._plan, self._compiled)
-            )
+            metadata = SimpleResultMetaData(keys_for(self._plan, self._compiled, self._names))
+            if not self.needs_names:
+                self._metadata = metadata
         return metadata
+
+    def name_columns(self, names: list[str]) -> None:
+        """Record the driver's name for each result column; see `needs_names`."""
+        self._names = names
+        self.needs_names = False
 
     @property
     def entities(self) -> Plan | None:

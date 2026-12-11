@@ -183,11 +183,7 @@ def statements(draw) -> dict[str, Any]:
     slots = [slot for _, slot in elements]
     if compound:
         slots = [("column",)] * width
-    # A bare `text()` is keyed by its text, where Core takes the driver's name for
-    # it (`?column?` on postgres): a documented difference (`result.keys_for`).
-    has_text = any(isinstance(element, TextClause) for element, _ in elements)
-    return {"statement": statement, "slots": slots, "ordered": limit is not None,
-            "keys": not has_text}
+    return {"statement": statement, "slots": slots, "ordered": limit is not None}
 
 
 def _flatten(row: Any, slots: list[tuple[Any, ...]]) -> list[Any]:
@@ -282,5 +278,5 @@ def test_a_read_matches_core(url, case):
     # `execute()`'s rows are always rows, even of one entity.
     rows = [_flatten(tuple(row) if len(slots) > 1 else row[0], slots) for row in out["executed"]]
     _same(rows, out["core"], case["ordered"])
-    if case["keys"] and all(slot[0] == "column" for slot in slots):
+    if all(slot[0] == "column" for slot in slots):
         assert out["executed_keys"] == out["keys"]

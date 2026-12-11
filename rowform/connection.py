@@ -22,7 +22,7 @@ from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncResult, AsyncScalarResult
 
 from . import result as _result
-from .errors import EngineStateError, StatementError
+from .errors import ConfigurationError, EngineStateError, StatementError
 from .query import CoreQuery, _one_row
 
 if TYPE_CHECKING:
@@ -246,6 +246,8 @@ class Connection:
         chunks = engine._chunks(
             query, bound, extracted, chunk, self._pinned, status, schema_map
         )
+        if query.needs_names:
+            chunks = await _started(chunks)
         return AsyncResult(_result.chunked_result(plan, query.result_metadata, chunks))
 
     async def stream_scalars(
@@ -489,3 +491,23 @@ class _Held:
 
     async def __aexit__(self, *exc: object) -> None:
         return None
+
+
+async def _started(make_chunks: Any) -> Any:
+    """`make_chunks`, run as far as its first chunk: the keys of a bare `text()`
+    column are the driver's, known once the statement has run, as Core's stream has
+    by the time it returns. Later calls continue the same rows at the first's size.
+    """
+    rest = make_chunks(None)
+    first = [await anext(rest)]
+
+    async def chunks(size: int | None) -> AsyncIterator[list[Any]]:
+        if size is not None and size < 1:
+            raise ConfigurationError(f"chunk must be at least 1, got {size}")
+        while first:
+            yield first.pop()
+        async for rows in rest:
+            yield rows
+
+    return chunks
+

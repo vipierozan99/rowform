@@ -401,6 +401,15 @@ class TestKeysMatchCore:
         "exists": sa.select(sa.exists().where(Author.id == 1)),
         "distinct": sa.select(sa.distinct(Author.id)),
         "label": sa.select(Author.id.label("x")),
+        "text": sa.select(Author.id, sa.text("'x'")),
+        "aliased text": sa.select(sa.text("'x' AS y"), Author.name),
+        "text in a compound": sa.union_all(
+            sa.select(sa.text("'a'"), Author.id), sa.select(sa.literal_column("'b'"), Author.id)
+        ),
+        "text in returning": sa.update(Author.__table__)
+        .where(Author.id == 1)
+        .values(name="ada")
+        .returning(sa.text("'x'"), Author.id),
         "returning": sa.update(Author.__table__)
         .where(Author.id == 1)
         .values(name="ada")
@@ -427,10 +436,28 @@ class TestKeysMatchCore:
             result = await conn.execute(sa.select(Author, Book, Book.title).join(Book))
         assert list(result.keys()) == ["Author", "Book", "title"]
 
-    async def test_a_bare_text_column_is_keyed_by_its_text(self, engine):
-        """The compiler has no result column for it, so none of its names line up;
-        Core keys it by the name the driver reports instead."""
+    async def test_a_bare_text_column_is_keyed_as_the_driver_names_it(self, engine):
+        """The compiler has no name for it; Core takes the driver's, which postgres
+        spells `?column?` for an expression with no alias. A text never run before
+        on this engine, so the stream has to learn the name before it returns."""
+        statement = sa.select(sa.text("'unseen'"), sa.text("2 AS b"), Author.name).where(
+            Author.id == sa.bindparam("who")
+        )
+        async with engine.sa_engine.connect() as core:
+            expected = list((await core.execute(statement, {"who": 1})).keys())
         async with engine.connect() as conn:
-            result = await conn.execute(sa.select(Author.id, sa.text("'x'")).where(Author.id == 1))
-        assert list(result.keys()) == ["id", "'x'"]
-        assert result.all() == [(1, "x")]
+            streamed = await conn.stream(statement, {"who": 99})
+            assert list(streamed.keys()) == expected
+            assert await streamed.all() == []
+            result = await conn.execute(statement, {"who": 1})
+        assert list(result.keys()) == expected
+        assert [tuple(row) for row in result] == [("unseen", 2, "ada")]
+
+    async def test_a_stream_that_learnt_its_names_still_takes_a_size(self, engine):
+        statement = sa.select(sa.text("'sized'"), Author.id).order_by(Author.id)
+        async with engine.connect() as conn:
+            streamed = (await conn.stream(statement)).yield_per(1)
+            assert [row[1] async for row in streamed] == [1, 2, 3, 4]
+            refused = (await conn.stream(sa.select(sa.text("'refused'"), Author.id))).yield_per(0)
+            with pytest.raises(rf.ConfigurationError, match="chunk must be at least 1, got 0"):
+                await refused.all()
