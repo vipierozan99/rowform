@@ -316,10 +316,14 @@ async def test_old_code_after_a_migration(target, shape, context):
             await engine.dispose()
         await clean_up(migration_url)
 
+    if shares_statements(url):
+        # Either engine may meet the shared stale statement, the first to run after
+        # the migration most often; every other attempt agrees across both.
+        met = [o for o in cores + rowforms if not (isinstance(o, tuple) and o[1] in STALE)]
+        assert all(o == met[0] for o in met), f"rowform {rowforms!r}; Core {cores!r}; true now {truth!r}"
+        return
     for attempt, (theirs, mine) in enumerate(zip(cores, rowforms, strict=True), 1):
-        assert mine == theirs or (
-            shares_statements(url) and isinstance(mine, tuple) and mine[1] in STALE
-        ), f"attempt {attempt}: rowform {mine!r}; Core {theirs!r}; true now {truth!r}"
+        assert mine == theirs, f"attempt {attempt}: rowform {mine!r}; Core {theirs!r}; true now {truth!r}"
 
 
 #: What postgres raises for a prepared statement the migration made stale: `cached
@@ -331,8 +335,8 @@ def shares_statements(url: str) -> bool:
     """pgbouncer 1.21+ keeps one server-side statement per query text and hands it to
     every client that prepares that text, so which attempt meets a stale one depends
     on the server it lands on, and none recovers until the pooler drops it
-    (`TestAPoolerThatSharesStatements`). There rowform is held to no stale values and
-    no error but a stale statement's.
+    (`TestAPoolerThatSharesStatements`). There Core and rowform are held to the same
+    outcome on every attempt that does not meet it.
     """
     return f":{PGBOUNCERS['1.22-transaction']}/" in url
 
