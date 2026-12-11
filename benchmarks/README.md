@@ -16,7 +16,6 @@ whose path is a contender slug; `tests/test_bench_cases.py` pins that.
 
 ```bash
 just bench micro run --shape flat                 # sqlite, one trial, not quotable
-just bench micro run --shape flat --backend mock  # rowform's row layer alone, canned rows
 ```
 
 ## Publishing a number

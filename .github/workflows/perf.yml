@@ -65,10 +65,8 @@ jobs:
           uv sync --all-groups
           (cd /tmp/base && uv sync --all-groups)
 
-      # Two contenders, and both are needed. `rowform (mock)` has no driver in the
-      # timed region, so a row-layer regression shows there at full size; the
-      # sqlite one is driver-dominated but is the only one that would catch a
-      # regression in the engine or the pool.
+      # The sqlite contender: driver-dominated, but every statement runs through
+      # Core, so there is no driver-free row layer left to time on its own.
       - name: Run both sides, alternating
         run: |
           set -euo pipefail
@@ -87,7 +85,7 @@ jobs:
           }
 
           for rep in 1 2; do
-            for only in "rowform" "rowform (mock)"; do
+            for only in "rowform"; do
               slug=$(echo "$only" | tr -cd '[:alnum:]')
               collect "$GITHUB_WORKSPACE" /tmp/perf/head "$only" "${slug}-${rep}"
               collect /tmp/base           /tmp/perf/base "$only" "${slug}-${rep}"

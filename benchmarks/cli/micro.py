@@ -36,7 +36,6 @@ import typer
 import benchmarks.micro.contenders  # noqa: F401 -- import for @contender registration side-effects
 from benchmarks.backends import postgres as postgres_backend
 from benchmarks.backends.sqlite import EphemeralSqlite
-from benchmarks.engines import mock as mock_engines
 from benchmarks.harness import affinity, equivalence, registry, result
 from benchmarks.harness import env as env_module
 from benchmarks.harness import memory as memory_module
@@ -149,7 +148,7 @@ def run(
     backend: str | None = typer.Option(
         None,
         "--backend",
-        help="only this backend ('sqlite', 'postgres', 'mock'). A recorded run "
+        help="only this backend ('sqlite', 'postgres'). A recorded run "
         "carries one equivalence block, so pick the backend you mean to publish",
     ),
     gc: str = typer.Option(
@@ -206,7 +205,7 @@ def run(
 def cell(
     slug: str = typer.Option(..., help="contender slug to time"),
     shape: str = typer.Option(...),
-    handle: str = typer.Option("", help="sqlite path or postgres DSN; empty for mock"),
+    handle: str = typer.Option("", help="sqlite path or postgres DSN"),
     limit: int = typer.Option(1000),
     iterations: int = typer.Option(1000),
     warmup: int = typer.Option(100),
@@ -233,8 +232,7 @@ async def _cell(
     warmup: int, gc_mode: str, out: Path,
 ) -> None:
     spec = registry.get(slug)
-    resolved = await mock_engines.canned_rows(shape, limit) if spec.backend == "mock" else handle
-    target, teardown = await spec.factory(ContenderInit(handle=resolved, limit=limit))
+    target, teardown = await spec.factory(ContenderInit(handle=handle, limit=limit))
     try:
         # One untimed call before warmup: its bytes are what the parent
         # compares against the hash its equivalence gate approved — without
@@ -383,12 +381,7 @@ async def _memory(
 def _reference_in(group: list[result.Cell]) -> result.Cell | None:
     """The cell everything else is measured against — exact `REFERENCE` name,
     or a unique `REFERENCE`-prefixed one.
-
-    Never for the mock group: `rowform (mock)` is a regression floor against
-    its own history, not a comparison.
     """
-    if group and group[0].params.get("backend") == "mock":
-        return None
     exact = [c for c in group if c.contender == REFERENCE]
     if exact:
         return exact[0]
@@ -485,8 +478,6 @@ async def _run(
             if backend == "sqlite":
                 db = EphemeralSqlite.create(shape, rows)
                 handle = db.path
-            elif backend == "mock":
-                handle = await mock_engines.canned_rows(shape, limit)
             elif backend == "postgres":
                 if not pg_dsn:
                     typer.echo(
