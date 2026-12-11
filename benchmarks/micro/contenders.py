@@ -19,6 +19,10 @@ The rules every cell is built on:
   literal `BEGIN` (pysqlite's savepoints are broken without one — `SqliteDriver`),
   while stock SQLAlchemy sends nothing before a SELECT; the floors match rowform.
 
+`rowform (via Core)` is not shipped: it prices the alternative design where rowform
+executes through SQLAlchemy's own `conn.execute()` and only builds its dataclasses
+from the rows Core has already decoded.
+
 Two rowform spellings, never blended: `rowform` is the result-layer claim (statement
 unprepared, same payload pass as the ORM rows); `rowform (idiomatic)` is the code an
 application writes (prepared once, dataclasses straight to orjson).
@@ -197,6 +201,41 @@ def _join_objs(pairs):
 
 def _wide_objs(objs):
     return [{f: getattr(e, f) for f in WIDE_FIELDS} for e in objs]
+
+
+# rowform's models over Core's decoded rows. Positional, because each model's
+# fields are its table's columns in order, which is what `select(Model)` returns.
+
+_SPLIT = len(AUTHOR_FIELDS)
+
+
+def _flat_models(rows):
+    return [User(*row) for row in rows]
+
+
+def _join_models(rows):
+    return [(Author(*row[:_SPLIT]), Post(*row[_SPLIT:])) for row in rows]
+
+
+def _wide_models(rows):
+    return [Event(*row) for row in rows]
+
+
+def _via_core(dsn: str, statement: Any, models: Any, payload: Any) -> tuple[Target, Teardown]:
+    engine = create_async_engine(dsn, **POOL)
+
+    async def target() -> bytes:
+        async with engine.begin() as conn:
+            result = await conn.execute(statement)
+            return dumps(payload(models(result.all())))
+
+    return target, engine.dispose
+
+
+_VIA_CORE = "rowform (via Core)"
+_VIA_CORE_DESCRIPTION = (
+    "Not shipped: Core executes and decodes, rowform's dataclasses are built from its rows."
+)
 
 
 # ==========================================================================
@@ -560,6 +599,42 @@ async def wide_sa_orm(init: ContenderInit) -> tuple[Target, Teardown]:
     return target, engine.dispose
 
 
+@contender(
+    _VIA_CORE,
+    backend="sqlite",
+    shape="flat",
+    shipped=False,
+    tags=("design",),
+    description=_VIA_CORE_DESCRIPTION,
+)
+async def flat_via_core(init: ContenderInit) -> tuple[Target, Teardown]:
+    return _via_core(_sa_dsn(init.handle), flat_stmt(init.limit), _flat_models, _flat_objs)
+
+
+@contender(
+    _VIA_CORE,
+    backend="sqlite",
+    shape="join",
+    shipped=False,
+    tags=("design",),
+    description=_VIA_CORE_DESCRIPTION,
+)
+async def join_via_core(init: ContenderInit) -> tuple[Target, Teardown]:
+    return _via_core(_sa_dsn(init.handle), join_stmt(init.limit), _join_models, _join_objs)
+
+
+@contender(
+    _VIA_CORE,
+    backend="sqlite",
+    shape="wide",
+    shipped=False,
+    tags=("design",),
+    description=_VIA_CORE_DESCRIPTION,
+)
+async def wide_via_core(init: ContenderInit) -> tuple[Target, Teardown]:
+    return _via_core(_sa_dsn(init.handle), wide_stmt(init.limit), _wide_models, _wide_objs)
+
+
 # ==========================================================================
 # postgres (asyncpg)
 # ==========================================================================
@@ -888,3 +963,39 @@ async def pg_wide_sa_orm(init: ContenderInit) -> tuple[Target, Teardown]:
             return dumps(_wide_objs(rows))
 
     return target, engine.dispose
+
+
+@contender(
+    _VIA_CORE,
+    backend="postgres",
+    shape="flat",
+    shipped=False,
+    tags=("design",),
+    description=_VIA_CORE_DESCRIPTION,
+)
+async def pg_flat_via_core(init: ContenderInit) -> tuple[Target, Teardown]:
+    return _via_core(_sa_dsn_pg(init.handle), flat_stmt(init.limit), _flat_models, _flat_objs)
+
+
+@contender(
+    _VIA_CORE,
+    backend="postgres",
+    shape="join",
+    shipped=False,
+    tags=("design",),
+    description=_VIA_CORE_DESCRIPTION,
+)
+async def pg_join_via_core(init: ContenderInit) -> tuple[Target, Teardown]:
+    return _via_core(_sa_dsn_pg(init.handle), join_stmt(init.limit), _join_models, _join_objs)
+
+
+@contender(
+    _VIA_CORE,
+    backend="postgres",
+    shape="wide",
+    shipped=False,
+    tags=("design",),
+    description=_VIA_CORE_DESCRIPTION,
+)
+async def pg_wide_via_core(init: ContenderInit) -> tuple[Target, Teardown]:
+    return _via_core(_sa_dsn_pg(init.handle), wide_stmt(init.limit), _wide_models, _wide_objs)
