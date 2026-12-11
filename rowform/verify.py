@@ -66,7 +66,8 @@ def _type_difference(held: Any, own: Any) -> str | None:
     if type(held) is not type(own):
         return f"class: {type(held).__name__} against {type(own).__name__}"
     theirs, ours = vars(held), vars(own)
-    for name in theirs.keys() & ours.keys():
+    # In definition order, not a set's: the same fault names the same attribute.
+    for name in [name for name in theirs if name in ours]:
         a, b = theirs[name], ours[name]
         if isinstance(a, TypeEngine) and isinstance(b, TypeEngine):
             if (inner := _type_difference(a, b)) is not None:

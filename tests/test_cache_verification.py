@@ -13,10 +13,13 @@ from __future__ import annotations
 import pytest
 import sqlalchemy as sa
 from conftest import Author, seed, sqlite_db
+from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.expression import ColumnClause
 
 import rowform as rf
+from rowform.query import CoreQuery
+from rowform.verify import verify
 
 
 @pytest.fixture
@@ -102,6 +105,97 @@ class TestWhatItCatches:
         assert await db.fetch_all(names("a-")) == ["a-ada"]
         with pytest.raises(rf.CacheMismatchError, match="marker"):
             await db.fetch_all(names("b-"))
+
+
+class Typed(ColumnClause):
+    """Binds the same value under a type its state picks, out of the key's sight."""
+
+    inherit_cache = True
+
+    def __init__(self, as_text: bool):
+        super().__init__("typed", sa.Integer())
+        self.as_text = as_text
+
+
+@compiles(Typed)
+def _typed(element, compiler, **kw):
+    type_ = sa.String() if element.as_text else sa.Integer()
+    return compiler.process(sa.bindparam("typed", 1, type_=type_), **kw)
+
+
+class Sized(sa.types.TypeDecorator):
+    """The difference is one level down, in the type it decorates."""
+
+    impl = sa.String
+    cache_ok = True
+
+    def __init__(self, size: int):
+        super().__init__(length=size)
+
+
+class Unequatable:
+    """Application state whose `==` raises, as a numpy array's truth value does."""
+
+    def __init__(self, label: str):
+        self.label = label
+
+    def __eq__(self, other):
+        raise ValueError("ambiguous")
+
+    __hash__ = object.__hash__
+
+    def __repr__(self):
+        return f"Unequatable({self.label!r})"
+
+
+class Opaque(sa.types.TypeDecorator):
+    impl = sa.String
+    cache_ok = True
+
+    def __init__(self, label: str):
+        super().__init__()
+        self.state = Unequatable(label)
+
+
+class TestHowItReports:
+    """Each kind of difference names itself, so the message says where to look."""
+
+    async def test_a_bind_type_of_another_class(self, db):
+        assert await db.fetch_all(sa.select(Typed(False))) == [1]
+        with pytest.raises(rf.CacheMismatchError, match="class: Integer against String"):
+            await db.fetch_all(sa.select(Typed(True)))
+
+    async def test_a_difference_inside_the_decorated_type(self, db):
+        def names(size: int) -> sa.Select:
+            return sa.select(sa.type_coerce(Author.name, Sized(size))).where(Author.id == 1)
+
+        assert await db.fetch_all(names(5)) == ["ada"]
+        with pytest.raises(rf.CacheMismatchError, match=r"impl\.`length`: 5 against 9"):
+            await db.fetch_all(names(9))
+
+    async def test_state_whose_equality_raises_is_a_difference(self, db):
+        """Not the application's `ValueError`: state that cannot be compared is
+        reported as differing, which is what a reader of the failure needs."""
+
+        def names(label: str) -> sa.Select:
+            return sa.select(sa.type_coerce(Author.name, Opaque(label))).where(Author.id == 1)
+
+        assert await db.fetch_all(names("a")) == ["ada"]
+        with pytest.raises(rf.CacheMismatchError, match="Unequatable"):
+            await db.fetch_all(names("a"))
+
+    def test_rows_planned_another_way(self):
+        """The plan is in the engine's key (`models_selected`), so only a direct call
+        reaches this: two statements with one SQL whose rows mean different things."""
+        dialect = sqlite.dialect()
+        undeclared = sa.select(sa.select(Author).subquery("s"))
+        declared_sub = sa.select(Author).subquery("s")
+        rf.alias(Author, of=declared_sub)
+        declared = sa.select(declared_sub)
+        cached, fresh = CoreQuery(undeclared, dialect), CoreQuery(declared, dialect)
+        assert cached.sql == fresh.sql
+        with pytest.raises(rf.CacheMismatchError, match="cached rows"):
+            verify(cached, fresh, declared._generate_cache_key())
 
 
 class TestWhatItLeavesAlone:

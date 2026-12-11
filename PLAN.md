@@ -56,7 +56,10 @@ The suite's cache oracle never reports a mismatch in the suite: `verify.py:46,
 67, 73, 88-89` are uncovered, so a regression that made it always pass would go
 unnoticed.
 
-- [ ] One test per branch, each feeding a deliberately divergent pair.
+- [x] One test per branch, each feeding a deliberately divergent pair. The plan
+      branch is reachable only by a direct call: the engine keys on the models.
+- [x] Found on the way: the report named whichever differing attribute a set
+      iterated first, so the same fault read differently per hash seed.
 
 ## 4. Stateful: rowform and Core sharing one transaction
 
