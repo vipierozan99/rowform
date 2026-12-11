@@ -181,7 +181,7 @@ class Connection:
                     f"Put {', '.join(sorted(params))} in every dict instead."
                 )
             if not parameters:
-                return _result.no_rows(None)
+                return _result.no_rows()
         else:
             parameters = {**(parameters or {}), **params} or None
         result, run, statement = await engine._execute(self.sa_connection, statement, parameters)
