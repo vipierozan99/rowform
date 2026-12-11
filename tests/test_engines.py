@@ -12,7 +12,9 @@ import warnings
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Base, Book, Tag, engine_at, sqlite_url
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped
 
 import rowform as rf
@@ -305,6 +307,35 @@ class TestStatementMatrix:
         )
         rows = await engine.fetch_all(sa.select(Author).where(Author.id.in_(prolific)))
         assert [a.name for a in rows] == ["ada"]
+
+
+class _ShoutedName(sa.sql.expression.ColumnElement[str]):
+    """An element with no generic compilation: only the dialects below render it."""
+
+    type = sa.String()
+    inherit_cache = True
+
+
+@compiles(_ShoutedName, "sqlite")
+@compiles(_ShoutedName, "postgresql")
+def _render_shouted_name(element, compiler, **kw):
+    return "upper(t_authors.name)"
+
+
+class TestDialectOnlyConstructs:
+    """What only the engine's dialect can render. Core runs these; planning one
+    must not need any other compiler."""
+
+    async def test_an_element_compiled_for_this_dialect_only(self, engine):
+        statement = sa.select(Author.id, _ShoutedName()).select_from(Author).where(Author.id == 1)
+        assert await engine.fetch_all(statement) == [(1, "ADA")]
+        assert (await engine.execute(statement)).all() == [(1, "ADA")]
+
+    async def test_a_postgres_array_slice(self, engine):
+        if engine.dialect.name == "sqlite":
+            pytest.skip("sqlite has no ARRAY")
+        statement = sa.select(postgresql.array([1, 2, 3])[1:2], Author.id).where(Author.id == 1)
+        assert await engine.fetch_all(statement) == [([1, 2], 1)]
 
 
 class TestWrites:

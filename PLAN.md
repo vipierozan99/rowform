@@ -1,0 +1,99 @@
+# Test gaps: plan
+
+From a review of the suite on 2026-12-11: full run under coverage against sqlite,
+asyncpg and psycopg (97% line+branch), plus probes against Core. Each item lands as
+its own commit with its test; docs are updated in one pass at the end, from the
+"Stale docs" list below.
+
+## 0. Bug: the planner compiles every SELECT a second time, without a dialect
+
+`planner._nullable_froms` calls `Select.get_final_froms()`, which SQLAlchemy
+implements by compiling the whole statement with `StrSQLCompiler`. Anything only
+the real dialect can render fails there, though Core runs it:
+
+- `select(t.c.arr[1:2])` on a postgres `ARRAY` → `UnsupportedCompilationError`
+  from `execute` and `fetch_all`, on asyncpg and psycopg.
+- any element registered with `@compiles(X, "postgresql")` only.
+
+It is also a second full compile per cache miss.
+
+- [x] Failing tests: an ARRAY slice end to end on postgres, a dialect-only
+      `@compiles` element through `fetch_all`.
+- [x] Fix: `CoreQuery` passes its compiled statement to `plan()`, which reads the
+      FROM list from `compiled.compile_state.froms`. `rf.plan(stmt)` without one
+      keeps `get_final_froms()`.
+- [x] Pin the coupling: `compile_state.froms` has the joins `get_final_froms()`
+      has, over the planner's matrix; list it in `pyproject.toml`.
+
+## 1. Generated reads beyond one table
+
+`test_property_hydration.py` generates projections of one sqlite table with one
+row. The planner's hard cases — joins, outer joins, aliases, subqueries, CTEs,
+unions, `text()` columns, labels, two models in a row — are only covered by the
+fixed matrix, and its fallbacks (`planner.py:84`, `:93`) never run.
+
+- [ ] A statement generator over the conftest Author/Book/Tag schema: FROM shapes
+      (table, alias, inner/outer/full join, subquery, CTE), a selected list mixing
+      whole entities, columns, labels and expressions, WHERE/ORDER/LIMIT,
+      sometimes a UNION. Run on sqlite, asyncpg and psycopg; Core is the oracle
+      for rows, values and types, and both must refuse alike.
+
+## 2. Postgres-only types
+
+Nothing pins ARRAY, JSONB, INTERVAL, TIMESTAMPTZ, BigInteger, INET, ranges,
+HSTORE, MONEY or a `TypeDecorator` against Core. All match today (probed on both
+drivers). The value strategies also skip NaN/±inf floats, 64-bit ints and
+timezone-aware datetimes.
+
+- [ ] A postgres-type equivalence test, generated values, both drivers, whole
+      entity and single-column projections (including element access).
+- [ ] Widen the sqlite value strategies: NaN/±inf, 64-bit ints, a
+      `TypeDecorator` column.
+
+## 3. `verify_cache`'s own failure branches
+
+The suite's cache oracle never reports a mismatch in the suite: `verify.py:46,
+67, 73, 88-89` are uncovered, so a regression that made it always pass would go
+unnoticed.
+
+- [ ] One test per branch, each feeding a deliberately divergent pair.
+
+## 4. Stateful: rowform and Core sharing one transaction
+
+`test_bind.py` checks hand-picked sequences. Goal 2 is a claim about any sequence.
+
+- [ ] A Hypothesis state machine over one `AsyncSession` (and one
+      `AsyncConnection`): Core writes, rowform writes, reads through both,
+      savepoints, rollbacks, commit. After every step both see the rows a plain
+      model predicts.
+
+## 5. Cancellation at random points
+
+`test_cancellation.py` cancels at fixed points.
+
+- [ ] Cancel reads, streams and scoped writes after a generated delay or at a
+      generated driver call; afterwards the pool is whole, the next checkout is
+      clean and nothing uncommitted survived.
+
+## 6. Small untested refusals and pass-throughs
+
+- [ ] `query.py:321` — a default rowform cannot fill client-side.
+- [ ] `query.py:128` — result metadata of a statement that returns no rows.
+- [ ] `Connection.scalar`, `close`, `execution_options`, `closed`, `begin`,
+      `__repr__` (`connection.py`).
+- [ ] Declaration errors: `__tablename__` with no `Mapped[]` fields, one
+      `mapped_column()` in two class bodies, a non-FromClause `__table__`
+      (`model.py:205, 386, 406`).
+- [ ] A stale prepared statement whose retry fails again (`engine.py:895`).
+- [ ] A driver error during `copy_in` (`engine.py:508`).
+
+## 7. Search harder, measure test strength
+
+- [ ] A Hypothesis `ci` profile (today's counts) and a `deep` profile (10x),
+      selected by `HYPOTHESIS_PROFILE`; the weekly canary runs `deep`.
+- [ ] One mutation-testing run (mutmut) over `rowform/`; record the score and
+      surviving mutants, fix the tests they point at. Not a CI job.
+
+## Stale docs (filled in as items land)
+
+- `docs/API.md`: `rf.plan(statement, compiled=None)` — pass the dialect's compile to plan what only a dialect renders.

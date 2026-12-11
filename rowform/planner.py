@@ -44,10 +44,15 @@ class Plan:
         return f"<Plan {', '.join(parts)}{'' if self.wrap else ' (unwrapped)'}>"
 
 
-def plan(stmt: Any) -> Plan:
-    """Build the entity plan for a `Select`, or for a write with RETURNING."""
+def plan(stmt: Any, compiled: Any = None) -> Plan:
+    """Build the entity plan for a `Select`, or for a write with RETURNING.
+
+    `compiled` is the statement compiled for its dialect, whose FROM list this
+    reads; without one, `get_final_froms()` compiles it again with no dialect,
+    which fails on anything only a dialect can render.
+    """
     columns = _selected(stmt)
-    nullable_froms = _nullable_froms(stmt)
+    nullable_froms = _nullable_froms(stmt, compiled)
     entity_starts = _entity_starts(stmt)
 
     entities: list[Entity] = []
@@ -158,7 +163,7 @@ def _entity_starts(stmt: Any) -> set[int]:
     return starts
 
 
-def _nullable_froms(stmt: Any) -> set[int]:
+def _nullable_froms(stmt: Any, compiled: Any) -> set[int]:
     """`id()` of every from clause reachable only through an OUTER join; an all-NULL
     run of its columns hydrates to `None` rather than an object full of `None`s.
     """
@@ -184,6 +189,7 @@ def _nullable_froms(stmt: Any) -> set[int]:
         if clause.full:
             leaves(clause.left, marked)
 
-    for from_clause in stmt.get_final_froms():
+    froms = stmt.get_final_froms() if compiled is None else compiled.compile_state.froms
+    for from_clause in froms:
         walk(from_clause)
     return marked

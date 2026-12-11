@@ -48,6 +48,9 @@ classifiers = [
 # `Column._copy`/`_set_type`/`_reset_memoizations` and `TypeEngine._isnull`
 # (class-body columns, pinned by `tests/test_model.py::TestClassBodyReferences`),
 # `compiled._result_columns` (Result keys, pinned by `tests/test_result.py::TestKeysMatchCore`),
+# `compiled.compile_state.froms` (the FROM list the planner reads instead of
+# `get_final_froms()`, which compiles again with no dialect, pinned by
+# `tests/test_planner.py::test_the_compiled_from_list_is_get_final_froms`),
 # `construct_params(_check=False)` (`verify_cache`, pinned by `tests/test_cache_verification.py`),
 # `preparer._render_schema_translates` (`schema_translate_map`, pinned by
 # `tests/test_schema_translate.py`),

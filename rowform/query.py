@@ -102,7 +102,9 @@ class CoreQuery(Generic[R]):
             compiled.post_compile_params or compiled.literal_execute_params
         )
         self._prefetch = _prefetch_defaults(compiled)
-        self._plan: Plan | None = plan(statement) if _returns_rows(statement) else None
+        self._plan: Plan | None = (
+            plan(statement, compiled) if _returns_rows(statement) else None
+        )
         self._hydrate: Any = None
         self._codes: Any = None
         self._described: Any = None
