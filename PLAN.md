@@ -32,11 +32,19 @@ row. The planner's hard cases — joins, outer joins, aliases, subqueries, CTEs,
 unions, `text()` columns, labels, two models in a row — are only covered by the
 fixed matrix, and its fallbacks (`planner.py:84`, `:93`) never run.
 
-- [ ] A statement generator over the conftest Author/Book/Tag schema: FROM shapes
+- [x] A statement generator over the conftest Author/Book/Tag schema: FROM shapes
       (table, alias, inner/outer/full join, subquery, CTE), a selected list mixing
       whole entities, columns, labels and expressions, WHERE/ORDER/LIMIT,
       sometimes a UNION. Run on sqlite, asyncpg and psycopg; Core is the oracle
       for rows, values and types, and both must refuse alike.
+- [x] Checked it bites: with outer-join nullability or a model's column order
+      broken in the planner, it fails within a few examples. 6,000 examples
+      across two seeds found nothing in the planner itself.
+- [ ] **Open question, not changed:** a bare `text()` column's `Result` key is
+      its text (`'t'`, `1 AS one`), where Core's is the name the driver reports
+      (`?column?` on postgres, `one`). `result.keys_for` documents this. Matching
+      Core needs the column names from the driver, which rowform skips on
+      psycopg for cost. The generator compares keys only without `text()`.
 
 ## 2. Postgres-only types
 
