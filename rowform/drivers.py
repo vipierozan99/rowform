@@ -8,7 +8,9 @@ SQLAlchemy checked out, and the dialect is the wrapping engine's own.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
+import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -24,6 +26,11 @@ from .query import CoreQuery
 
 # Cursor names are per session: nested `fetch_iter`s on one connection need distinct ones.
 _STREAM_NAMES = itertools.count()
+
+#: A statement that cannot write: sqlite rolls back the whole transaction when it
+#: interrupts a write inside one, a read only the read.
+_READ = re.compile(r"\s*(SELECT|VALUES|WITH)\b", re.IGNORECASE)
+_WRITE = re.compile(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE)
 
 
 class Driver(ABC):
@@ -183,31 +190,54 @@ class SqliteDriver(Driver):
         """`interrupt()` the statement still running in aiosqlite's worker thread."""
         await conn.interrupt()
 
+    @asynccontextmanager
+    async def _interrupted_on_cancel(self, conn: Any, sql: str) -> AsyncIterator[None]:
+        """A cancelled await leaves its statement running in aiosqlite's worker thread,
+        and whatever unwinds next — a rollback, SQLAlchemy's own for a savepoint —
+        queues behind it; so it is interrupted where the cancellation lands. Not a
+        write inside a transaction: sqlite would roll the whole transaction back, and
+        a savepoint's rollback then fail. That waits, as it does under Core.
+        """
+        try:
+            yield
+        except asyncio.CancelledError:
+            if not conn.in_transaction or (_READ.match(sql) and not _WRITE.search(sql)):
+                await conn.interrupt()
+            raise
+
     async def fetch(self, conn, sql, params, describe):
         # Cursor left unclosed here and in execute/execute_many: a sqlite3 cursor holds
         # no server resource, and `aiosqlite.Cursor.close` is a worker-thread hop.
-        cursor = await conn.execute(sql, params)
-        rows = await cursor.fetchall()
+        async with self._interrupted_on_cancel(conn, sql):
+            cursor = await conn.execute(sql, params)
+            rows = await cursor.fetchall()
         return rows, cursor.description if describe else None
 
     async def stream(self, conn, sql, params, chunk, query):
         """`fetchmany` on sqlite's own incremental cursor; it streams anything, RETURNING included."""
-        cursor = await conn.execute(sql, params)
+        async with self._interrupted_on_cancel(conn, sql):
+            cursor = await conn.execute(sql, params)
         try:
             description = cursor.description
-            rows = await cursor.fetchmany(chunk)
+            async with self._interrupted_on_cancel(conn, sql):
+                rows = await cursor.fetchmany(chunk)
             yield rows, description
-            while rows := await cursor.fetchmany(chunk):
+            while True:
+                async with self._interrupted_on_cancel(conn, sql):
+                    rows = await cursor.fetchmany(chunk)
+                if not rows:
+                    return
                 yield rows, description
         finally:
             await cursor.close()
 
     async def execute(self, conn, sql, params):
-        cursor = await conn.execute(sql, params or ())  # unclosed — see fetch()
-        if cursor.description is not None:
-            # Core's implicit RETURNING of a generated key: nobody reads it here,
-            # and sqlite refuses to commit past an unread row.
-            await cursor.fetchall()
+        async with self._interrupted_on_cancel(conn, sql):
+            cursor = await conn.execute(sql, params or ())  # unclosed — see fetch()
+            if cursor.description is not None:
+                # Core's implicit RETURNING of a generated key: nobody reads it here,
+                # and sqlite refuses to commit past an unread row.
+                await cursor.fetchall()
         return cursor.rowcount
 
     async def execute_many(self, conn, sql, params):

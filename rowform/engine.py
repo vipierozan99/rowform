@@ -712,8 +712,8 @@ class Engine:
                 try:
                     yield conn
                 except asyncio.CancelledError:
-                    # Here, not only in `_checkout`: the rollback on the way out would
-                    # wait behind a statement still running in aiosqlite's thread.
+                    # A write the driver left running: interrupting it rolls the
+                    # transaction back, which the rollback on the way out expects.
                     await self.driver.on_cancelled(self.driver.native(dbapi_conn))
                     raise
                 finally:
