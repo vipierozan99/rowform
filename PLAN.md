@@ -87,9 +87,14 @@ unnoticed.
 
 `test_cancellation.py` cancels at fixed points.
 
-- [ ] Cancel reads, streams and scoped writes after a generated delay or at a
+- [x] Cancel reads, streams and scoped writes after a generated delay or at a
       generated driver call; afterwards the pool is whole, the next checkout is
       clean and nothing uncommitted survived.
+- [x] Done by injection rather than delay: the k-th driver call (fetch,
+      execute, executemany, entering a transaction, a stream's chunk) cancels
+      its own task, before or after its work, so a failure shrinks and replays.
+- [x] Checked it bites: with `_checkout` swallowing the cancellation, it fails
+      on the first example. Three seeds found nothing in rowform.
 
 ## 6. Small untested refusals and pass-throughs
 
