@@ -44,9 +44,10 @@ class Driver(ABC):
     def configure(self, engine: Any) -> None:
         """Per-driver setup on the `AsyncEngine` being wrapped. Default: none."""
 
-    async def on_cancelled(self, conn: Any) -> None:
-        """Called from Core's error hook when a rowform statement is cancelled, before
-        Core invalidates the connection. Default: nothing; postgres cancels server-side.
+    def on_cancelled(self, dbapi_connection: Any, cursor: Any) -> None:
+        """Called in Core's greenlet, from its error hook, when a rowform statement is
+        cancelled and before Core invalidates the connection; `cursor` is the DBAPI
+        cursor, if any. Default: nothing; postgres cancels server-side.
         """
 
     @cached_property
@@ -116,10 +117,15 @@ class SqliteDriver(Driver):
             # `await_only` is safe: rowform is async-only, so this runs in a greenlet.
             await_only(conn.connection.driver_connection.execute("BEGIN"))
 
-    async def on_cancelled(self, conn: Any) -> None:
+    def on_cancelled(self, dbapi_connection: Any, cursor: Any) -> None:
         """`interrupt()` the statement still running in aiosqlite's worker thread:
-        closing the connection, which Core does next, would queue behind it."""
-        await conn.interrupt()
+        closing the connection, which Core does next, would queue behind it. Then
+        close the cursor: sqlite keeps a server-side cursor's lock past the
+        connection's close until its statement is finalized.
+        """
+        await_only(dbapi_connection.driver_connection.interrupt())
+        if cursor is not None:
+            cursor.close()
 
 
 class AsyncpgDriver(Driver):

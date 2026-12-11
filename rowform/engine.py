@@ -24,7 +24,6 @@ from sqlalchemy.engine.interfaces import CacheStats
 from sqlalchemy.engine.result import SimpleResultMetaData
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncResult
-from sqlalchemy.util import await_only
 
 from .compile import compile_hydrator
 from .connection import _ACTIVE, _RUNNING, Connection, _partitions, _Run
@@ -663,10 +662,10 @@ class Engine:
         if run is None or run.engine is not self:
             return
         if isinstance(context.original_exception, asyncio.CancelledError):
-            # Core invalidates the connection next, and closing aiosqlite's queues
-            # behind the statement still running in its thread: interrupt it first.
+            # Core invalidates the connection next; see `Driver.on_cancelled`.
             dbapi_connection = context.connection.connection.dbapi_connection
-            await_only(self.driver.on_cancelled(self.driver.native(dbapi_connection)))
+            execution = context.execution_context
+            self.driver.on_cancelled(dbapi_connection, execution and execution.cursor)
         if run.around is None:
             return
         around, run.around = run.around, None
