@@ -35,6 +35,8 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Tag, seed, sqlite_db
+from sqlalchemy import event
+from sqlalchemy.util import await_only
 
 # A statement that is still running a quarter of a second in. sqlite has no
 # sleep, so a recursive CTE counts instead; `.columns()` makes it something the
@@ -215,6 +217,35 @@ class TestEverySqliteCallIsInterrupted:
             sqlite_engine, lambda e: e.begin(), lambda conn: conn.execute(insert, {"id": 900})
         )
         assert await sqlite_engine.fetch_all(sa.select(Tag.id).where(Tag.id == 900)) == []
+
+
+class TestTheLockGoesWithTheConnection:
+    async def test_a_cancelled_stream_leaves_the_file_writable(self, sqlite_path):
+        """sqlite keeps an open cursor's lock past its connection's close, until the
+        statement is finalized; Core's invalidation closes only the connection, so
+        the lock would last as long as anything referenced the cursor."""
+        async with sqlite_db(sqlite_path) as db:
+            await seed(db)
+
+            async def cancel_here() -> None:
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+
+            def after(*_args: Any) -> None:
+                event.remove(db.sa_engine.sync_engine, "after_cursor_execute", after)
+                await_only(cancel_here())
+
+            event.listen(db.sa_engine.sync_engine, "after_cursor_execute", after)
+
+            async def stream() -> None:
+                async for _ in db.fetch_iter(sa.select(Author), chunk=1):
+                    pass
+
+            task = asyncio.create_task(stream())  # held: its traceback holds the cursor
+            await asyncio.wait([task])
+            assert task.cancelled()
+            async with sqlite_db(sqlite_path, connect_args={"timeout": 0.1}) as other:
+                await other.execute(sa.delete(Tag))
 
 
 @asynccontextmanager
