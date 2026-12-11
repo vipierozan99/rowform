@@ -1,13 +1,9 @@
-"""Per-statement code generation: driver rows -> model instances.
+"""Per-statement code generation: Core's rows -> model instances.
 
 One function is generated per statement shape so each field store is a plain
 `STORE_ATTR` against a fixed name, which CPython's specialising interpreter
 quickens; `setattr`/descriptor calls defeat that. The source is kept on the
 function as `__source__`.
-
-Type conversion is SQLAlchemy's: each column's `result_processor` is asked of
-the dialect-adapted type and inlined, so sqlite's string `DateTime` or
-postgres's `Numeric` decode exactly as they would through `Row`.
 """
 
 from __future__ import annotations
@@ -21,46 +17,18 @@ from .planner import Plan
 _LOG = logging.getLogger("rowform")
 
 
-def result_processor(column: Any, dialect: Any, coltype: Any) -> Any:
-    """SQLAlchemy's own value decoder for one selected column, or None.
-
-    `_cached_result_processor` (private) because the processor must come from the
-    dialect's implementation of the type — `sa.Numeric` is `_PsycopgNumeric` on
-    psycopg. `coltype` is the DBAPI type code: postgres `Numeric` raises without
-    one, which is why hydrators are built after the first execute.
+def compile_hydrator(plan: Plan, width: int) -> Any:
+    """Build a `rows -> list` function for one planned statement, over rows of
+    `width` columns already decoded by Core.
     """
-    return column.type._cached_result_processor(dialect, coltype)
-
-
-def compile_hydrator(plan: Plan, dialect: Any, coltypes: list[Any]) -> Any:
-    """Build a `rows -> list` function for one planned statement. `coltypes` are the
-    DBAPI type codes from `cursor.description`, aligned with `plan.columns`; sqlite
-    reports `None` for every column.
-    """
-    if len(coltypes) != len(plan.columns):
+    if width != len(plan.columns):
         raise PlanError(
-            f"the statement plans {len(plan.columns)} columns but the driver "
-            f"described {len(coltypes)}; refusing to hydrate rather than "
-            f"mis-assign fields"
+            f"the statement plans {len(plan.columns)} columns but the result has "
+            f"{width}; refusing to hydrate rather than mis-assign fields"
         )
 
-    # No dialect: the rows come from Core's `Result`, already decoded.
-    processors = [
-        None if dialect is None else result_processor(column, dialect, coltype)
-        for column, coltype in zip(plan.columns, coltypes)
-    ]
-
-    namespace: dict[str, Any] = {"_new": object.__new__}
+    namespace: dict[str, Any] = {"_new": object.__new__, "_set": object.__setattr__}
     field_vars = [f"f{i}" for i in range(len(plan.columns))]
-
-    def read(index: int) -> str:
-        """The expression yielding column `index`'s Python value."""
-        processor = processors[index]
-        if processor is None:
-            return field_vars[index]
-        name = f"_p{index}"
-        namespace[name] = processor
-        return f"{name}({field_vars[index]})"
 
     lines = [
         "def _hydrate(rows):",
@@ -74,7 +42,7 @@ def compile_hydrator(plan: Plan, dialect: Any, coltypes: list[Any]) -> Any:
     offset = 0
     for position, entity in enumerate(plan.entities):
         if entity[0] == "column":
-            slots.append(read(offset))
+            slots.append(field_vars[offset])
             offset += 1
             continue
 
@@ -83,6 +51,9 @@ def compile_hydrator(plan: Plan, dialect: Any, coltypes: list[Any]) -> Any:
         slots.append(target)
         namespace[f"_c{position}"] = model_cls
         mine = field_vars[offset : offset + len(pairs)]
+        # A frozen dataclass refuses attribute stores; its own `__init__` goes
+        # through `object.__setattr__`, and so does this.
+        frozen = model_cls.__dataclass_params__.frozen
 
         indent = "        "
         if nullable:
@@ -95,7 +66,10 @@ def compile_hydrator(plan: Plan, dialect: Any, coltypes: list[Any]) -> Any:
 
         lines.append(f"{indent}{target} = _new(_c{position})")
         for attr, _ in pairs:
-            lines.append(f"{indent}{target}.{attr} = {read(offset)}")
+            if frozen:
+                lines.append(f"{indent}_set({target}, {attr!r}, {field_vars[offset]})")
+            else:
+                lines.append(f"{indent}{target}.{attr} = {field_vars[offset]}")
             offset += 1
 
     if plan.wrap:

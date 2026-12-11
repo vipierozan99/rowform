@@ -9,28 +9,23 @@ observable there.
 
 from __future__ import annotations
 
-import datetime as dt
-
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Book, Wide
-from sqlalchemy.dialects.sqlite import aiosqlite
+from conftest import Author, Book
 from sqlalchemy.orm import Mapped
 
 import rowform as rf
 
-SQLITE = aiosqlite.dialect()
 
-
-def build(statement, dialect=SQLITE):
+def build(statement):
     p = rf.plan(statement)
-    return p, rf.compile_hydrator(p, dialect, [None] * len(p.columns))
+    return p, rf.compile_hydrator(p, len(p.columns))
 
 
 class TestShape:
     def test_a_whole_model_is_not_wrapped(self):
         _, hydrate = build(sa.select(Author))
-        [author] = hydrate([(1, "ada", 1)])
+        [author] = hydrate([(1, "ada", True)])
         assert isinstance(author, Author)
         assert (author.id, author.name, author.active) == (1, "ada", True)
 
@@ -87,40 +82,6 @@ class TestOuterJoins:
         assert test[0].count(" is None") == 3  # Book has three columns
 
 
-class TestProcessors:
-    def test_a_column_needing_no_conversion_compiles_to_a_bare_store(self):
-        _, hydrate = build(sa.select(Author.id, Author.name))
-        assert "_p0(" not in hydrate.__source__
-        assert "_p1(" not in hydrate.__source__
-
-    def test_sqlite_boolean_gets_a_processor(self):
-        _, hydrate = build(sa.select(Author))
-        assert "active = _p2(f2)" in hydrate.__source__
-        [author] = hydrate([(1, "ada", 1)])
-        assert author.active is True
-
-    def test_the_processors_come_from_sqlalchemy_per_column(self):
-        """Not a hand-written type table: the same `result_processor` `Row` runs.
-        On sqlite that is 8 of the 13 wide columns; on asyncpg it would be
-        almost none, and each of those compiles to a bare store."""
-        _, hydrate = build(sa.select(Wide))
-        converted = {
-            line.split(".")[1].split(" ")[0]
-            for line in hydrate.__source__.splitlines()
-            if "= _p" in line
-        }
-        assert converted == {"flag", "when", "day", "clock", "amount", "colour", "uid", "payload"}
-
-    def test_result_processor_is_none_where_the_driver_already_decodes(self):
-        assert rf.result_processor(Author.id, SQLITE, None) is None
-        assert rf.result_processor(Author.active, SQLITE, None) is not None
-
-    def test_a_datetime_round_trips_through_sqlite_s_string_storage(self):
-        _, hydrate = build(sa.select(Wide.when))
-        [when] = hydrate([("2024-03-01 12:30:45.123456",)])
-        assert when == dt.datetime(2024, 3, 1, 12, 30, 45, 123456)
-
-
 class TestGeneratedSource:
     def test_source_is_attached_for_inspection(self):
         _, hydrate = build(sa.select(Author))
@@ -158,14 +119,33 @@ def test_a_slotted_model_hydrates():
         active: Mapped[bool]
 
     _, hydrate = build(sa.select(Slotted))
-    [row] = hydrate([(1, "ada", 1)])
+    [row] = hydrate([(1, "ada", True)])
     assert isinstance(row, Slotted)
     assert (row.id, row.name, row.active) == (1, "ada", True)
 
 
+@pytest.mark.parametrize("slots", [False, True])
+def test_a_frozen_model_hydrates(slots):
+    """A frozen dataclass refuses attribute stores, so its fields are set the way
+    the dataclass's own `__init__` sets them."""
+
+    class Base(rf.Base):
+        metadata = sa.MetaData()
+
+    class Frozen(Base, frozen=True, slots=slots):
+        __tablename__ = "frozen_hydrate"
+        id: Mapped[int] = rf.mapped_column(primary_key=True)
+        name: Mapped[str]
+
+    _, hydrate = build(sa.select(Frozen))
+    [row] = hydrate([(1, "ada")])
+    assert row == Frozen(id=1, name="ada")
+    assert hash(row) == hash(Frozen(id=1, name="ada"))
+
+
 def test_a_description_of_the_wrong_width_is_refused():
-    """Rather than mis-assign fields: the driver's account of the result is the
-    authority, and if it disagrees with the rf.plan something is wrong upstream."""
+    """Rather than mis-assign fields: Core's account of the result is the authority,
+    and if it disagrees with the plan something is wrong upstream."""
     p = rf.plan(sa.select(Author))
     with pytest.raises(ValueError, match="refusing to hydrate"):
-        rf.compile_hydrator(p, SQLITE, [None, None])
+        rf.compile_hydrator(p, 2)
