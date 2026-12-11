@@ -25,9 +25,9 @@ users = await db.fetch_all(sa.select(User).where(User.name.like("a%")))   # list
 `User` is one declaration doing three jobs: `User.__table__` is a real `sa.Table`
 (for `create_all()`, `Inspector`, Alembic); `sa.select(User)` and `User.id > 100` are
 real Core expressions; `user.id` is an `int` on a plain dataclass. SQLAlchemy Core
-compiles every statement, and SQLAlchemy's engine owns the pool and the
-transactions. rowform takes the driver's rows and fills dataclasses with a
-generated function — no `Row`, no `Session`, no instance state.
+compiles and executes every statement, and SQLAlchemy's engine owns the pool and
+the transactions. rowform takes the rows Core decoded and fills dataclasses with a
+generated function — no `Session`, no instance state.
 
 > **Status: early.** Tested against sqlite, asyncpg and psycopg; benchmarked;
 > not on PyPI; never run in production. Requires `sqlalchemy>=2.1.9,<2.2`.
@@ -58,10 +58,10 @@ async with Session() as session, session.begin():
         users = await conn.fetch_all(sa.select(User))
 ```
 
-**Values are SQLAlchemy's.** Each selected column decodes through its own dialect
-`result_processor`, so a `DateTime` on sqlite or a `Numeric` on postgres comes back
-exactly as it would through `Row`. The suite checks this against Core as an oracle
-over generated statements.
+**Values are SQLAlchemy's.** Core runs every statement and decodes every row, so a
+`DateTime` on sqlite or a `Numeric` on postgres comes back exactly as it would
+through `Row`. The suite checks this against Core as an oracle over generated
+statements.
 
 ## Reading
 
@@ -92,7 +92,7 @@ existing code move over a query at a time.
 ## Scopes
 
 ```python
-users = await db.fetch_all(stmt)          # one-shot: pooled connection, no transaction
+users = await db.fetch_all(stmt)          # one-shot: a pooled connection, one statement
 
 async with db.begin() as conn:            # begin-once: commit on exit, rollback on error
     await conn.execute(sa.update(Account).where(...))
@@ -105,11 +105,11 @@ async with db.connect() as conn:          # commit-as-you-go, like AsyncConnecti
     await conn.commit()
 ```
 
-A one-shot `fetch_all`/`fetch_one` on a `SELECT` takes a pooled connection
-directly and runs outside any transaction: one snapshot, no `BEGIN`/`COMMIT` (on
-asyncpg, except the run that first prepares the statement on that connection), no
-isolation level. A read that needs either belongs in a scope. Calling `db.fetch_*`
-*inside* a scope raises rather than silently reading from another connection.
+A one-shot `fetch_all`/`fetch_one` on a `SELECT` runs in a transaction as Core runs
+one, except on sqlite, where rowform sends no `BEGIN` before it: one statement, one
+snapshot. A read that needs a transaction or an isolation level belongs in a scope.
+Calling `db.fetch_*` *inside* a scope raises rather than silently reading from
+another connection.
 
 The `BEGIN`, `COMMIT` and `SAVEPOINT` are SQLAlchemy's. On aiosqlite, wrapping an
 engine registers SQLAlchemy's documented pysqlite recipe on it (`isolation_level=None`
@@ -132,6 +132,9 @@ the driver's exception as `.orig`.
 
 ## Performance
 
+These numbers predate rowform executing through Core and are to be re-recorded;
+rowform now runs Core's execution path and its result layer, then hydrates.
+
 Medians, ms per read of 1000 rows (`@1` is one row), one contender per process, GC
 off, pinned cores, CPU boost off, byte-identical output enforced before timing.
 Every contender runs the same Core-compiled SQL inside `BEGIN`…`COMMIT`, except
@@ -151,15 +154,17 @@ postgres 16 (asyncpg, loopback):
 **rowform costs about what Core costs and returns typed dataclasses where Core
 returns tuples; the ORM costs 2–6x.** It is not faster than Core's result layer:
 SQLAlchemy 2.0 builds `Row` in C, and a plain dataclass constructor matches the
-generated hydrator. The idiomatic margin is skipping SQLAlchemy's execution path and
-a dict pass before serialization. All of this is CPU on loopback; over a real network
+generated hydrator. The idiomatic margin was skipping SQLAlchemy's execution path,
+which rowform no longer does, and a dict pass before serialization. All of this is
+CPU on loopback; over a real network
 the round trips dominate and every row above converges. The sqlite table, the
 recipe, the gates and the lessons are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## What it costs
 
-- **SQLAlchemy is a hard dependency**, and rowform reads its private compiler and
-  result internals (listed in `pyproject.toml`), hence the `<2.2` pin.
+- **SQLAlchemy is a hard dependency**, and rowform reads some of its private
+  compiler, result and event internals (listed in `pyproject.toml`), hence the
+  `<2.2` pin.
 - **Every model carries a metaclass**, so `class User(Base, ABC)` and `Protocol`
   mixing raise `TypeError`. A decorator would compose but erases field types.
 - **No relationships, no unit of work.** You write every join; insert ordering and
