@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncResult, AsyncScalarResult
 
 from . import result as _result
 from .errors import ConfigurationError, EngineStateError, StatementError
-from .query import CoreQuery, _one_row, _require_rows, _returns_rows, _statement
+from .query import CoreQuery, _one_row, _require_rows, _returns_rows
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -169,7 +169,6 @@ class Connection:
         `text()`) returns Core's own `Result`.
         """
         engine = self._engine
-        statement = _statement(statement)
         if isinstance(parameters, (list, tuple)):
             if params:
                 raise StatementError(
@@ -181,7 +180,7 @@ class Connection:
                 return _result.no_rows(None)
         else:
             parameters = {**(parameters or {}), **params} or None
-        result, run = await engine._execute(self.sa_connection, statement, parameters)
+        result, run, statement = await engine._execute(self.sa_connection, statement, parameters)
         if not (result.returns_rows and _returns_rows(statement)):
             engine._observe(run, None, result)
             return result
@@ -209,7 +208,9 @@ class Connection:
             raise ConfigurationError(f"chunk must be at least 1, got {chunk}")
         statement = _require_rows(statement)
         bound = {**(parameters or {}), **params} or None
-        result, run = await engine._execute(self.sa_connection, statement, bound, stream=chunk)
+        result, run, statement = await engine._execute(
+            self.sa_connection, statement, bound, stream=chunk
+        )
         shape = engine._shape(statement, result)
         total = 0
 
@@ -380,7 +381,7 @@ class Connection:
             async with pipeline as entered:
                 yield entered
         except engine.driver.errors as err:
-            raise engine._wrap(err, self._native, None, None)
+            raise engine._wrap(err, None)
 
     def __repr__(self) -> str:
         state = "bound" if not self._owns else "open"
