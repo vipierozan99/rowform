@@ -19,9 +19,9 @@ The rules every cell is built on:
   literal `BEGIN` (pysqlite's savepoints are broken without one — `SqliteDriver`),
   while stock SQLAlchemy sends nothing before a SELECT; the floors match rowform.
 
-`rowform (via Core)` is not shipped: it prices the alternative design where rowform
-executes through SQLAlchemy's own `conn.execute()` and only builds its dataclasses
-from the rows Core has already decoded.
+`rowform (via Core)` is not shipped: it builds the same dataclasses from Core's rows
+with a plain constructor, so its distance to `rowform` is what rowform's planning and
+generated hydrator cost on top of Core.
 
 Two rowform spellings, never blended: `rowform` is the result-layer claim (statement
 unprepared, same payload pass as the ORM rows); `rowform (idiomatic)` is the code an
@@ -235,7 +235,7 @@ def _via_core(dsn: str, statement: Any, models: Any, payload: Any) -> tuple[Targ
 
 _VIA_CORE = "rowform (via Core)"
 _VIA_CORE_DESCRIPTION = (
-    "Not shipped: Core executes and decodes, rowform's dataclasses are built from its rows."
+    "Not shipped: Core's rows into rowform's dataclasses by a plain constructor."
 )
 
 
