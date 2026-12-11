@@ -653,23 +653,10 @@ class Engine:
 
     async def _fetch(self, sa_conn: AsyncConnection, statement: Any, params: Any) -> list[Any]:
         result, run = await self._execute(sa_conn, statement, params or None)
-        return self._decoded(self._shape(statement, result), result, run)
-
-    def _decoded(self, shape: _Shape, result: Any, run: _Run) -> list[Any]:
-        """Hydrated from the cursor's rows rather than Core's `Row`s: Core's async
-        adapters have fetched them by the time `execute()` returns, and a `Row` per
-        row is the cost this skips. `CursorResult.cursor` is SQLAlchemy's."""
-        if result.context.executemany:
-            # insertmanyvalues: Core gathers the rows of every batch itself.
-            rows = result.all()
-            self._observe(run, len(rows), result)
-            return shape.hydrate(rows)
-        cursor = result.cursor
-        hydrate = shape.raw(self.dialect, [column[1] for column in cursor.description])
-        rows = cursor.fetchall()
-        result.close()
+        shape = self._shape(statement, result)
+        rows = result.all()
         self._observe(run, len(rows), result)
-        return hydrate(rows)
+        return shape.hydrate(rows)
 
     def _shape(self, statement: Any, result: Any) -> _Shape:
         """How rows of `statement` hydrate, kept per compiled statement Core cached
@@ -741,23 +728,12 @@ class Engine:
 
 
 class _Shape:
-    __slots__ = ("_codes", "_raw", "hydrate", "metadata", "plan")
+    __slots__ = ("hydrate", "metadata", "plan")
 
     def __init__(self, statement: Any, compiled: Any, keys: list[str]):
         self.plan = plan(statement, compiled)
-        #: For rows Core has decoded (a stream's).
         self.hydrate = compile_hydrator(self.plan, None, [None] * len(keys))
         self.metadata = SimpleResultMetaData(keys_for(self.plan, keys))
-        self._raw: Any = None
-        self._codes: Any = None
-
-    def raw(self, dialect: Any, codes: list[Any]) -> Any:
-        """For the cursor's own rows: decoded by the result processors Core would
-        run, chosen by the DBAPI type codes, so it is built again if they change."""
-        if codes != self._codes:
-            self._raw = compile_hydrator(self.plan, dialect, codes)
-            self._codes = codes
-        return self._raw
 
 
 def _context(result: Any) -> Any:

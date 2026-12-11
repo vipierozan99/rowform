@@ -186,7 +186,9 @@ class Connection:
             engine._observe(run, None, result)
             return result
         shape = engine._shape(statement, result)
-        return _result.result_for(shape.plan, shape.metadata, engine._decoded(shape, result, run))
+        rows = result.all()
+        engine._observe(run, len(rows), result)
+        return _result.result_for(shape.plan, shape.metadata, shape.hydrate(rows))
 
     async def scalar(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
         return (await self.execute(statement, parameters, **params)).scalar()
