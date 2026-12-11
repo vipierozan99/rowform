@@ -39,14 +39,13 @@ serializes about 2x slower — leave `slots` off for JSON endpoints.
 
 ## One-shot or scope
 
-A one-shot runs one statement on a pooled connection with **no transaction**
-(on asyncpg, the first run of a statement on a connection prepares it inside a
-`BEGIN`/`COMMIT`); a scope holds one connection, and `begin()` wraps it in a
-transaction. One-shot when one statement is the whole job; scope when two
+A one-shot runs one statement on a pooled connection, in a transaction of its own
+as Core runs one (on sqlite with no `BEGIN` at all); a scope holds one connection,
+and `begin()` wraps it in a transaction. One-shot when one statement is the whole job; scope when two
 statements must agree.
 
 ```python
-users = await db.fetch_all(sa.select(User).limit(100))      # one-shot, no BEGIN
+users = await db.fetch_all(sa.select(User).limit(100))      # one-shot
 
 async with db.begin(isolation_level="REPEATABLE READ") as conn:  # postgres: one snapshot
     users = await conn.fetch_all(sa.select(User))
@@ -99,7 +98,7 @@ engine's connection.
 
 ## Tracing
 
-`around=` wraps each driver round trip, which is where a span belongs:
+`around=` wraps each statement Core sends for rowform, which is where a span belongs:
 
 ```python
 from opentelemetry import trace
@@ -111,8 +110,8 @@ db = rf.Engine(sa_engine, around=lambda sql: tracer.start_as_current_span(
 ))
 ```
 
-A streamed read opens one span per chunk, so the consumer's own spans never nest
-inside a database span.
+A streamed read is one statement and one span, closed before the first row reaches
+the consumer, so the consumer's own spans never nest inside a database span.
 
 ## FastAPI
 
@@ -275,7 +274,7 @@ class User(Timestamped):
 ### Migrating under live traffic
 
 In a rolling deploy the old code keeps serving while the migration runs, with
-statements it prepared and hydrators it built against the old schema. A model
+statements it prepared against the old schema. A model
 selects each of its columns by name, so what matters is what happens to those:
 
 | migration | old code, connected directly | old code behind pgbouncer 1.21+ with prepared statements |
@@ -285,14 +284,13 @@ selects each of its columns by name, so what matters is what happens to those:
 | add an enum value | safe until it reads a row holding the new value, then `LookupError`, as Core | same |
 | rename a column it selects | every read raises `UndefinedColumn` | same |
 | drop a column it selects | every read raises `UndefinedColumn` | same |
-| change a column's type | a statement prepared before, in a scope or a session, can raise once per connection, then reads the new type; a one-shot read runs again and does not raise | fails until the pooler drops its servers; see below |
+| change a column's type | on asyncpg a statement prepared before raises once, then reads the new type; psycopg prepares again and does not raise | fails until the pooler drops its servers; see below |
 | drop and recreate an enum | as a type change | as a type change |
 | drop and recreate a view, in one transaction | reads the new view; as a type change if a column's type changed | same |
 
-All of this is Core's behaviour too, with one difference: after `numeric` becomes
-`double precision` (or back) a warm Core engine keeps decoding with the old type's
-processor, while rowform rebuilds its hydrator from the type codes the server
-now reports and returns what a fresh engine would.
+All of this is Core's behaviour, since Core runs rowform's statements. That
+includes `numeric` becoming `double precision` (or back): a warm engine keeps
+decoding with the old type's processor, where a fresh one would not.
 
 So a rename or a drop is expand/contract: add the new column and write both, deploy
 code that reads the new one, then drop the old in a later migration. Remove a field
@@ -342,10 +340,8 @@ transaction pooling, as SQLAlchemy warns; let pgbouncer's `server_lifetime` reti
 them. The libpq 17 requirement is psycopg's own, documented for prepared statements
 through pgbouncer. Tested on pgbouncer 1.20 and 1.22.
 
-On asyncpg a one-shot read that has to prepare its statement does so inside a
-`BEGIN`/`COMMIT`, as Core always does; one whose statement is already prepared on
-its connection runs without. With no cache (`NullPool`, or a cache size of 0) every
-read prepares, and costs what Core's does. See also
+A one-shot read on postgres runs in a transaction, as Core's does, so SQLAlchemy's
+asyncpg adapter prepares and executes on one server connection. See also
 [Migrating under live traffic](#migrating-under-live-traffic).
 
 ## Testing with sqlite
