@@ -191,7 +191,7 @@ class Connection:
         shape = engine._shape(statement, result)
         rows = result.all()
         engine._observe(run, len(rows), result)
-        return _result.result_for(shape.plan, shape.metadata, shape.hydrate(rows))
+        return _result.result_for(shape.plan, shape.metadata, shape.hydrate(rows), result.rowcount)
 
     async def scalar(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
         return (await self.execute(statement, parameters, **params)).scalar()
@@ -233,7 +233,10 @@ class Connection:
             finally:
                 engine._observe(run, total, result)
 
-        return AsyncResult(_result.chunked_result(shape.plan, shape.metadata, chunks))
+        # `yield_per` is what Core's stream carries, and what sizes `partitions()`
+        # and `fetchmany()` when the caller gives none.
+        hydrated = _result.chunked_result(shape.plan, shape.metadata, chunks).yield_per(chunk)
+        return AsyncResult(hydrated)
 
     async def stream_scalars(
         self, statement: Any, parameters: Any = None, *, chunk: int = 1000, **params: Any

@@ -346,9 +346,9 @@ every accessor is the upstream implementation:
 
 | | |
 |---|---|
-| `await conn.execute(stmt, parameters=None, **params)` | `Result`; a list of dicts is an executemany |
+| `await conn.execute(stmt, parameters=None, **params)` | `Result`, with Core's `rowcount` (-1 where the driver reports none, as for a sqlite SELECT); a list of dicts is an executemany |
 | `await conn.scalar(stmt, ...)` / `await conn.scalars(stmt, ...)` | as `AsyncConnection` |
-| `await conn.stream(stmt, *, chunk=1000, ...)` / `stream_scalars(...)` | `AsyncResult` / `AsyncScalarResult` over a server cursor |
+| `await conn.stream(stmt, *, chunk=1000, ...)` / `stream_scalars(...)` | `AsyncResult` / `AsyncScalarResult` over a server cursor; `chunk` is its `yield_per`, which sizes `partitions()` and `fetchmany()` given none |
 | `await conn.exec_driver_sql(sql, parameters=None)` | a literal string, through Core's `exec_driver_sql` |
 | `conn.begin()` / `conn.begin_nested()` | SQLAlchemy's `AsyncTransaction`, unwrapped |
 | `await conn.commit()` / `rollback()` / `close()` | `EngineStateError` on a `bind=` scope |
