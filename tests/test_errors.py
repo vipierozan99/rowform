@@ -13,6 +13,8 @@ asserts `TypeError` at each of them; here they are re-asserted as
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Base, engine_at, sqlite_url
@@ -198,6 +200,20 @@ class TestEngineStateError:
         async with engine.begin():
             with pytest.raises(rowform.EngineStateError, match=f"conn\\.{method}"):
                 await getattr(engine, method)(sa.select(Author))
+
+    @pytest.mark.parametrize("method", ["execute", "execute_many", "fetch_iter"])
+    async def test_so_do_the_one_shots_that_take_other_arguments(self, engine, method):
+        insert = sa.insert(Author.__table__)
+        calls = {
+            "execute": lambda: engine.execute(sa.select(Author)),
+            "execute_many": lambda: engine.execute_many(insert, [{"id": 9, "name": "x"}]),
+            "fetch_iter": lambda: engine.fetch_iter(sa.select(Author)),
+        }
+        async with engine.begin():
+            with pytest.raises(rowform.EngineStateError, match=f"conn\\.{method}\\("):
+                called = calls[method]()
+                if inspect.isawaitable(called):
+                    await called
 
     async def test_it_looks_past_an_inner_scope_on_another_engine(
         self, sqlite_engine, tmp_path

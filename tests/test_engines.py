@@ -12,6 +12,7 @@ import warnings
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Base, Book, Tag, engine_at, sqlite_url
+from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.ext.compiler import compiles
@@ -80,6 +81,14 @@ class TestFetchAll:
         query = engine.prepare(sa.select(Author).where(Author.id.in_([1, 3])))
         rows = await engine.fetch_all(query)
         assert sorted(a.id for a in rows) == [1, 3]
+
+    async def test_a_prepared_query_carries_its_compile(self, engine):
+        read = engine.prepare(sa.select(Author.name).where(Author.id == 1))
+        assert read.dialect is engine.dialect
+        assert read.sql == str(read.statement.compile(dialect=engine.dialect))
+        assert (read.is_select, read.returns_rows) == (True, True)
+        returning = engine.prepare(sa.insert(Author.__table__).returning(Author.id))
+        assert (returning.is_select, returning.returns_rows) == (False, True)
 
     async def test_bindparam_is_reusable_across_calls(self, engine):
         query = engine.prepare(
@@ -414,6 +423,24 @@ class TestWrites:
         async with engine_at(url) as elsewhere:
             name = await elsewhere.fetch_one(sa.select(Author.name).where(Author.id == 95))
         assert name == "unscoped"
+
+    async def test_a_one_shot_read_is_never_committed(self, engine):
+        """Whichever one-shot runs it, a SELECT's scope ends without a COMMIT: one
+        would be a round trip the read did not need."""
+        commits: list[object] = []
+        event.listen(engine.sa_engine.sync_engine, "commit", commits.append)
+        statement = sa.select(Author).where(Author.id > sa.bindparam("floor"))
+        await engine.fetch_all(statement, floor=0)
+        await engine.fetch_all(engine.prepare(statement), floor=0)
+        await engine.fetch_one(statement, floor=0)
+        _ = [a async for a in engine.fetch_iter(statement, floor=0)]
+        await engine.execute(statement, {"floor": 0})
+        assert await engine.scalar(statement, {"floor": 3}) is not None
+        assert len((await engine.scalars(statement, {"floor": 3})).all()) == 1
+        assert commits == []
+
+        await engine.execute(sa.update(Author.__table__).values(active=True))
+        assert len(commits) == 1
 
     async def test_execute_returns_a_sqlalchemy_result(self, engine):
         result = await engine.execute(sa.select(Author).order_by(Author.id))
