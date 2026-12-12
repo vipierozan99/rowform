@@ -206,6 +206,24 @@ class TestConnectionHandling:
             assert await _cursors_left(conn, refused(conn)) == core
             assert len(await conn.fetch_all(sa.select(Author))) == 4
 
+    async def test_a_stream_that_fails_while_read_closes_its_cursor(self, engine):
+        """An error raised while reading ends the stream, so its cursor goes as a
+        closed Core stream's does: on sqlite an open read holds the lock every
+        other connection's write waits on."""
+
+        async def failed(conn):
+            result = (await conn.stream(sa.select(Author))).yield_per(0)
+            with pytest.raises(rf.ConfigurationError):
+                await anext(aiter(result))
+
+        async with engine.begin() as conn:
+            core = await _cursors_left(conn, conn.sa_connection.stream(sa.select(Author.__table__)))
+            assert await _cursors_left(conn, failed(conn)) == core
+        async with engine.sa_engine.connect() as one, engine.sa_engine.connect() as other:
+            for conn in (one, other):
+                await conn.execute(sa.update(Author.__table__).values(active=True))
+                await conn.commit()
+
     async def test_repeated_streams_do_not_exhaust_the_pool(self, sqlite_path, seeded_sqlite):
         async with sqlite_db(sqlite_path, pool_size=1, max_overflow=1) as db:
             for _ in range(6):

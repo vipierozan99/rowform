@@ -150,12 +150,17 @@ class Connection:
             nonlocal total
             # Not `size or chunk`: an explicit 0 must reach the guard.
             wanted = size if size is not None else chunk
-            if wanted < 1:
-                raise ConfigurationError(f"chunk must be at least 1, got {wanted}")
             try:
+                if wanted < 1:
+                    raise ConfigurationError(f"chunk must be at least 1, got {wanted}")
                 async for part in _partitions(run, result, wanted):
                     total += len(part)
                     yield shape.hydrate(part)
+            except Exception:
+                # A failed read ends the stream; on sqlite an open cursor would hold
+                # the lock other connections' writes wait on.
+                await result.close()
+                raise
             finally:
                 report()
 
