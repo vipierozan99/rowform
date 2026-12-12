@@ -13,7 +13,8 @@
     users = await db.fetch_all(sa.select(User).where(User.name == "ada"))  # list[User]
 
 `fetch_*` returns hydrated objects; `execute()` returns SQLAlchemy's own `Result`.
-`rf.Connection(db, conn)` reads on a SQLAlchemy `AsyncConnection` you opened, inside its transaction.
+`db.begin()`/`db.connect()` are `AsyncEngine`'s, yielding an `rf.Connection`;
+`rf.Connection(db, conn)` reads on an `AsyncConnection` you opened, inside its transaction.
 """
 
 from .compile import compile_hydrator

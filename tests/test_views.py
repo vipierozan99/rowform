@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Book, connect, create_all, drop_all
+from conftest import Author, Book, create_all, drop_all
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Mapped
 
@@ -104,7 +104,7 @@ class TestOnTheDatabase:
     async def test_drop_all_drops_it(self, engine, views):
         metadata, view = views
         await drop_all(engine, metadata)
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             names = await conn.sa_connection.run_sync(
                 lambda sync: sa.inspect(sync).get_view_names()
             )

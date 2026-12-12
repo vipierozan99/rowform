@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Book, begin, connect
+from conftest import Author, Book
 
 import rowform as rf
 
@@ -25,7 +25,7 @@ class TestOneEntity:
     """`select(Author)` — the shape where the two tracks differ."""
 
     async def test_all_gives_rows_not_entities(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             rows = (await conn.execute(sa.select(Author).order_by(Author.id))).all()
         assert isinstance(rows[0], sa.Row)
         assert rows[0][0].name == "ada"
@@ -33,27 +33,27 @@ class TestOneEntity:
 
     async def test_the_hot_track_gives_the_entity(self, engine):
         """Same statement, other track, no Row."""
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             rows = await conn.fetch_all(sa.select(Author).order_by(Author.id))
         assert isinstance(rows[0], Author)
 
     async def test_scalars_unwraps(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             authors = (await conn.execute(sa.select(Author).order_by(Author.id))).scalars().all()
         assert [a.name for a in authors] == ["ada", "brian", "carol", "dan"]
 
     async def test_a_row_is_a_tuple(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             rows = (await conn.execute(sa.select(Author).order_by(Author.id))).all()
         assert rows[0][0].name == "ada"
 
     async def test_attribute_access_by_entity_name(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             row = (await conn.execute(sa.select(Author).order_by(Author.id))).first()
         assert row.Author.name == "ada"
 
     async def test_scalar_one_and_friends(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             one = sa.select(Author).where(Author.id == 1)
             assert (await conn.execute(one)).scalar_one().name == "ada"
             assert (await conn.execute(one)).scalar_one_or_none().name == "ada"
@@ -63,26 +63,26 @@ class TestOneEntity:
             assert (await conn.execute(none)).scalar() is None
 
     async def test_iteration_yields_rows(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             names = [row[0].name for row in await conn.execute(sa.select(Author).order_by(Author.id))]
         assert names == ["ada", "brian", "carol", "dan"]
 
 
 class TestOneScalarColumn:
     async def test_all_and_scalars(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             statement = sa.select(Author.name).order_by(Author.id)
             rows = (await conn.execute(statement)).all()
             assert rows[0][0] == "ada", "a 1-tuple, as SQLAlchemy gives"
             assert (await conn.execute(statement)).scalars().all()[0] == "ada"
 
     async def test_mappings_keys_off_the_column(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             rows = (await conn.execute(sa.select(Author.name).order_by(Author.id))).mappings().all()
         assert rows[0] == {"name": "ada"}
 
     async def test_keys(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.execute(sa.select(Author.name, Author.id))
         assert list(result.keys()) == ["name", "id"]
 
@@ -91,7 +91,7 @@ class TestOneScalarColumn:
         from a scalar source as the end of the rows.
         """
         null = sa.select(sa.cast(sa.null(), sa.String))
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             assert (await conn.execute(null)).one() == (None,)
             assert (await conn.execute(null)).first() == (None,)
             assert (await conn.execute(null)).one_or_none() == (None,)
@@ -104,7 +104,7 @@ class TestOneScalarColumn:
         mixed = sa.select(
             sa.case((Author.id == 2, sa.null()), else_=Author.name).label("maybe")
         ).order_by(Author.id)
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             assert (await conn.execute(mixed)).scalars().all() == ["ada", None, "carol", "dan"]
             assert (await conn.execute(mixed.where(Author.id >= 2))).first() == (None,)
             assert (await conn.execute(mixed.where(Author.id == 1))).scalar_one() == "ada"
@@ -114,14 +114,14 @@ class TestOneOuterJoinedEntity:
     async def test_no_match_is_a_row_holding_none(self, engine):
         """An outer-joined entity with no match hydrates to `None`, which is a row."""
         statement = sa.select(Book).select_from(Author).outerjoin(Book).where(Author.id == 4)
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             assert (await conn.execute(statement)).one() == (None,)
             assert (await conn.execute(statement)).scalar_one() is None
 
 
 class TestTwoEntities:
     async def test_all_is_already_a_tuple(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             rows = (
                 await conn.execute(
                     sa.select(Author, Book).outerjoin(Book).order_by(Author.id, Book.id)
@@ -131,7 +131,7 @@ class TestTwoEntities:
         assert rows[0][0].name == "ada"
 
     async def test_scalars_takes_the_first(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             firsts = (
                 await conn.execute(
                     sa.select(Author, Book).outerjoin(Book).order_by(Author.id, Book.id)
@@ -142,21 +142,21 @@ class TestTwoEntities:
 
 class TestTwoScalarColumns:
     async def test_row_attribute_and_index_agree(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             row = (await conn.execute(sa.select(Author.name, Author.id).order_by(Author.id))).first()
         assert row.name == "ada"
         assert row[1] == 1
         assert tuple(row) == ("ada", 1)
 
     async def test_mappings(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             rows = (
                 await conn.execute(sa.select(Author.name, Author.id).order_by(Author.id))
             ).mappings().all()
         assert rows[0] == {"name": "ada", "id": 1}
 
     async def test_scalars_index(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             ids = (
                 await conn.execute(sa.select(Author.name, Author.id).order_by(Author.id))
             ).scalars(1).all()
@@ -165,7 +165,7 @@ class TestTwoScalarColumns:
 
 class TestEntityBesideScalar:
     async def test_it_is_a_two_slot_row(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             row = (
                 await conn.execute(
                     sa.select(Author, Book.title).join(Book).order_by(Author.id).limit(1)
@@ -177,29 +177,29 @@ class TestEntityBesideScalar:
 
 class TestTheExceptionsAreSQLAlchemysOwn:
     async def test_one_with_no_rows(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             with pytest.raises(sa.exc.NoResultFound):
                 (await conn.execute(sa.select(Author).where(Author.id == 999))).one()
 
     async def test_one_with_many_rows(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             with pytest.raises(sa.exc.MultipleResultsFound):
                 (await conn.execute(sa.select(Author))).one()
 
     async def test_one_or_none_with_many_rows(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             with pytest.raises(sa.exc.MultipleResultsFound):
                 (await conn.execute(sa.select(Author))).one_or_none()
 
     async def test_one_returns_the_row(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             row = (await conn.execute(sa.select(Author).where(Author.id == 1))).one()
         assert row[0].name == "ada"
 
 
 class TestNoResultSet:
     async def test_rowcount_and_returns_rows(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             result = await conn.execute(
                 sa.insert(Author.__table__).values(id=80, name="p", active=True)
             )
@@ -213,7 +213,7 @@ class TestNoResultSet:
         """The driver's figure: -1 for a sqlite SELECT, and for psycopg's SELECT
         and INSERT ... RETURNING."""
         insert = sa.insert(Author.__table__).returning(Author.id)
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             for ours, core in [
                 (sa.select(Author), sa.select(Author)),
                 (
@@ -227,7 +227,7 @@ class TestNoResultSet:
                 assert result.rowcount == expected.rowcount
 
     async def test_reading_it_raises_rather_than_returning_empty(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             result = await conn.execute(
                 sa.insert(Author.__table__).values(id=81, name="q", active=True)
             )
@@ -238,7 +238,7 @@ class TestNoResultSet:
     async def test_a_write_with_returning_does_return(self, engine):
         """RETURNING is a result set, so it takes the normal path — no closed
         result, no ResourceClosedError."""
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             result = await conn.execute(
                 sa.insert(Author.__table__)
                 .values(id=82, name="r", active=True)
@@ -249,13 +249,13 @@ class TestNoResultSet:
 
 class TestPartitionsAndUnique:
     async def test_partitions(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.execute(sa.select(Author).order_by(Author.id))
             sizes = [len(p) for p in result.partitions(3)]
         assert sizes == [3, 1]
 
     async def test_unique_on_scalars(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.execute(sa.select(Author.active))
             assert sorted(result.scalars().unique().all()) == [False, True]
 
@@ -263,7 +263,7 @@ class TestPartitionsAndUnique:
         """A rowform model is an `eq=True` dataclass, so Python sets `__hash__` to
         None and SQLAlchemy's identity-based dedupe cannot hash it. Recorded
         rather than worked around: the fix is `frozen=True` on the model."""
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.execute(sa.select(Author))
             with pytest.raises(TypeError, match="unhashable"):
                 result.unique().all()
@@ -271,13 +271,13 @@ class TestPartitionsAndUnique:
 
 class TestStreaming:
     async def test_stream_scalars(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.stream(sa.select(Author).order_by(Author.id), chunk=2)
             names = [a.name async for a in result.scalars()]
         assert names == ["ada", "brian", "carol", "dan"]
 
     async def test_stream_partitions_honour_the_requested_size(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.stream(sa.select(Author).order_by(Author.id))
             sizes = [len(p) async for p in result.partitions(3)]
         assert sizes == [3, 1]
@@ -286,7 +286,7 @@ class TestStreaming:
         """`partitions()` and `fetchmany()` with no size take the stream's
         `yield_per`, so `chunk=3` must size them as Core's `yield_per=3` does."""
         statement = sa.select(Author).order_by(Author.id)
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             ours = [len(p) async for p in (await conn.stream(statement, chunk=3)).partitions()]
             core = await conn.sa_connection.stream(statement.execution_options(yield_per=3))
             assert ours == [len(p) async for p in core.partitions()] == [3, 1]
@@ -306,7 +306,7 @@ class TestStreaming:
                 yield part
 
         monkeypatch.setattr(rf.connection, "_partitions", recording)
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = (await conn.stream(sa.select(Author))).yield_per(3)
             assert len([row async for row in result]) == 4
             scalars = await conn.stream_scalars(sa.select(Author), chunk=3)
@@ -317,7 +317,7 @@ class TestStreaming:
     async def test_an_impossible_chunk_is_refused_before_anything_runs(self, engine, chunk):
         seen: list[object] = []
         engine.observer = lambda *call: seen.append(call)
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             with pytest.raises(rf.ConfigurationError, match=f"chunk must be at least 1, got {chunk}"):
                 await conn.stream(sa.select(Author), chunk=chunk)
         assert seen == []
@@ -326,19 +326,19 @@ class TestStreaming:
         """`yield_per(0)` reaches the chunk factory as an explicit 0, a bad size —
         it must hit the same guard `fetch_iter(chunk=0)` does rather than silently
         fall back to the stream's `chunk=` the way an unset (None) size does (T4)."""
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = (await conn.stream(sa.select(Author).order_by(Author.id))).yield_per(0)
             with pytest.raises(rf.ConfigurationError, match="chunk must be at least 1"):
                 async for _ in result:
                     pass
 
     async def test_stream_scalars_shorthand(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.stream_scalars(sa.select(Author).order_by(Author.id))
             assert [a.name async for a in result] == ["ada", "brian", "carol", "dan"]
 
     async def test_rows_stream_as_rows(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.stream(sa.select(Author.name, Author.id).order_by(Author.id))
             rows = [row async for row in result]
         assert rows[0].name == "ada"
@@ -434,7 +434,7 @@ class TestBothTracksAgree:
     async def test_same_objects_either_way(self, engine):
         """The tracks differ in packaging, never in the values."""
         statement = sa.select(Author).order_by(Author.id)
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             hot = await conn.fetch_all(statement)
             compat = (await conn.execute(statement)).scalars().all()
         assert hot == compat
@@ -442,7 +442,7 @@ class TestBothTracksAgree:
 
     async def test_scalar_projection_agrees(self, engine):
         statement = sa.select(Author.name, Author.id).order_by(Author.id)
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             hot = await conn.fetch_all(statement)
             compat = (await conn.execute(statement)).all()
         assert hot == compat
@@ -482,17 +482,17 @@ class TestKeysMatchCore:
         async with engine.sa_engine.connect() as core:
             expected = list((await core.execute(statement)).keys())
             await core.rollback()
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             assert list((await conn.execute(statement)).keys()) == expected
 
     async def test_an_entity_keeps_its_class_name(self, engine):
         """Core has no entity; rowform names it as the ORM does."""
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.execute(sa.select(Author, Book.id).join(Book))
         assert list(result.keys()) == ["Author", "id"]
 
     async def test_a_scalar_after_two_entities(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.execute(sa.select(Author, Book, Book.title).join(Book))
         assert list(result.keys()) == ["Author", "Book", "title"]
 
@@ -505,7 +505,7 @@ class TestKeysMatchCore:
         )
         async with engine.sa_engine.connect() as core:
             expected = list((await core.execute(statement, {"who": 1})).keys())
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             streamed = await conn.stream(statement, {"who": 99})
             assert list(streamed.keys()) == expected
             assert await streamed.all() == []
@@ -515,7 +515,7 @@ class TestKeysMatchCore:
 
     async def test_a_stream_that_learnt_its_names_still_takes_a_size(self, engine):
         statement = sa.select(sa.text("'sized'"), Author.id).order_by(Author.id)
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             streamed = (await conn.stream(statement)).yield_per(1)
             assert [row[1] async for row in streamed] == [1, 2, 3, 4]
             refused = (await conn.stream(sa.select(sa.text("'refused'"), Author.id))).yield_per(0)

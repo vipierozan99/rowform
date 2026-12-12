@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import AUTHORS, Author, Book, begin, sqlite_db
+from conftest import AUTHORS, Author, Book, sqlite_db
 
 NAMES = [a["name"] for a in AUTHORS]
 BY_ID = sa.select(Author).order_by(Author.id)
@@ -86,7 +86,7 @@ class TestConcurrentTransactions:
         read = asyncio.Barrier(2)
 
         async def writer(author_id: int, name: str, other: str):
-            async with begin(pg_engine) as conn:
+            async with pg_engine.begin() as conn:
                 await conn.execute(
                     sa.insert(Author.__table__).values(id=author_id, name=name, active=True)
                 )
@@ -106,7 +106,7 @@ class TestConcurrentTransactions:
         wrote = asyncio.Barrier(2)
 
         async def commits():
-            async with begin(pg_engine) as conn:
+            async with pg_engine.begin() as conn:
                 await conn.execute(
                     sa.insert(Author.__table__).values(id=93, name="keeper", active=True)
                 )
@@ -114,7 +114,7 @@ class TestConcurrentTransactions:
 
         async def rolls_back():
             with pytest.raises(RuntimeError):
-                async with begin(pg_engine) as conn:
+                async with pg_engine.begin() as conn:
                     await conn.execute(
                         sa.insert(Author.__table__).values(id=94, name="goner", active=True)
                     )
@@ -152,7 +152,7 @@ class TestEveryCheckoutComesBack:
     async def test_after_scopes_that_roll_back(self, engine):
         async def failing_scope():
             with pytest.raises(RuntimeError):
-                async with begin(engine) as conn:
+                async with engine.begin() as conn:
                     await conn.fetch_all(BY_ID)
                     raise RuntimeError("out")
 

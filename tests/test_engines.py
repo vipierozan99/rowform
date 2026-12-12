@@ -11,7 +11,7 @@ import warnings
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Base, Book, Tag, begin, create_all, drop_all, engine_at, sqlite_url
+from conftest import Author, Base, Book, Tag, create_all, drop_all, engine_at, sqlite_url
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -571,7 +571,7 @@ class TestColumnDefaults:
     async def test_an_update_by_parameters_gets_its_onupdate(self, stamped):
         await stamped.execute(sa.insert(STAMPED).values(id=1, name="a"))
         stmt = sa.update(STAMPED).where(STAMPED.c.id == sa.bindparam("key")).returning(STAMPED)
-        async with begin(stamped) as conn:
+        async with stamped.begin() as conn:
             (row,) = (await conn.execute(stmt, {"key": 1, "name": "b"})).all()
         assert (row.name, row.version) == ("b", 2)
 

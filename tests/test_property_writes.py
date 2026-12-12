@@ -28,7 +28,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import begin, create_all, drop_all, engine_at, examples, pg_url, sqlite_url
+from conftest import create_all, drop_all, engine_at, examples, pg_url, sqlite_url
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.dialects import postgresql, sqlite
@@ -276,7 +276,7 @@ async def _through_rowform(db: Any, execution: dict[str, Any]) -> dict[str, Any]
             statement = db.prepare(statement)
         if execution["scoped"]:
             options = {"schema_translate_map": MAP} if execution["schema"] == "scope" else {}
-            async with begin(db, **options) as conn:
+            async with db.begin(**options) as conn:
                 result = await conn.execute(statement, execution["parameters"])
         else:
             result = await db.execute(statement, execution["parameters"])

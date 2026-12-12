@@ -140,9 +140,7 @@ Attributes: `sa_engine`, `dialect` (the engine's own, `initialize()`d), `driver`
 per compiled statement in Core's cache, held weakly, so Core's
 `query_cache_size` bounds them).
 
-There is no `connect()` or `begin()`: open the `AsyncConnection` with SQLAlchemy
-and read through it with [`rf.Connection`](#rfconnection). Schema DDL is
-SQLAlchemy's too (`conn.run_sync(metadata.create_all)`, or Alembic).
+Schema DDL is SQLAlchemy's: `sa_conn.run_sync(metadata.create_all)`, or Alembic.
 
 ### One-shot reads
 
@@ -162,7 +160,7 @@ transaction**: it checks out from `sa_engine.execution_options(**driver.autocomm
 the same engine and pool, where rowform's `BEGIN` listener sends no `BEGIN` (not
 SQLAlchemy's `AUTOCOMMIT`, which resets with a `PRAGMA` on checkin). A lone
 statement is one snapshot either way; a read that needs a transaction goes through
-an [`rf.Connection`](#rfconnection). Postgres keeps Core's transaction: SQLAlchemy's asyncpg adapter
+[`begin()`](#connections). Postgres keeps Core's transaction: SQLAlchemy's asyncpg adapter
 prepares and executes in two round trips, which a transaction pooler could send to
 different servers ([pgbouncer](GUIDE.md#behind-pgbouncer)), and psycopg discards its
 prepared statements on a `ROLLBACK`, so in autocommit one a migration made stale
@@ -224,6 +222,24 @@ Bulk-load through COPY, postgres only (`UnsupportedError` elsewhere). Values go
 through the same bind processors an INSERT would. `columns` defaults to all;
 every row must carry each named one. Committed; inside a transaction, use
 `conn.copy_in()`.
+
+### Connections
+
+#### `async with engine.begin(**execution_options) as conn:`
+
+`AsyncEngine.begin()`, yielding an [`rf.Connection`](#rfconnection): commits on a
+clean exit, rolls back on any exception. `execution_options` reach
+`AsyncConnection.execution_options()` before the transaction begins —
+`isolation_level="SERIALIZABLE"`, `postgresql_readonly=True`.
+
+#### `async with engine.connect(**execution_options) as conn:`
+
+`AsyncEngine.connect()`: commit-as-you-go — the first statement autobegins,
+`conn.commit()` commits, leaving without it rolls back.
+
+Inside either, `engine.fetch_*`, `engine.execute` and `engine.copy_in` run on
+another pooled connection, outside the block's transaction, as `sa_engine.connect()`
+would; call `conn.*`.
 
 ### `schema_translate_map`
 
@@ -288,11 +304,10 @@ class Connection:
     def __init__(self, engine: rf.Engine, sa_connection: AsyncConnection): ...
 ```
 
-rowform's reads on an `AsyncConnection` you opened, inside its transaction: they
-see its uncommitted writes and roll back with it, and rowform begins nothing
-(except that `copy_in` begins one if none is open, as Core autobegins) and ends
-nothing. There is no `begin()`, `commit()` or `execution_options()` here, because
-`AsyncConnection` already has them: `conn.sa_connection.begin_nested()`.
+Yielded by `engine.begin()` and `engine.connect()`, or built over an
+`AsyncConnection` you opened: reads see its transaction's uncommitted writes and
+roll back with it, and rowform begins nothing (except that `copy_in` begins one if
+none is open, as Core autobegins) and ends nothing.
 
 ```python
 async with db.sa_engine.begin() as sa_conn:
@@ -316,6 +331,7 @@ every accessor is the upstream implementation:
 | `await conn.execute(stmt, parameters=None, **params)` | `Result`, with Core's `rowcount` (-1 where the driver reports none, as for a sqlite SELECT); a list of dicts is an executemany |
 | `await conn.scalar(stmt, ...)` / `await conn.scalars(stmt, ...)` | as `AsyncConnection` |
 | `await conn.stream(stmt, *, chunk=1000, ...)` / `stream_scalars(...)` | `AsyncResult` / `AsyncScalarResult` over a server cursor; `chunk` is its `yield_per`, which sizes `partitions()` and `fetchmany()` given none |
+| `conn.begin_nested()` / `await conn.commit()` / `await conn.rollback()` / `conn.in_transaction()` | `AsyncConnection`'s, forwarded; anything else is on `conn.sa_connection`. On a session's connection, ending the transaction ends it under the session |
 
 **Hot track** — hydrated objects, no `Result`, no `Row`:
 

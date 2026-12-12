@@ -41,18 +41,15 @@ serializes about 2x slower — leave `slots` off for JSON endpoints.
 
 A one-shot runs one statement on a pooled connection, in a transaction of its own
 as Core runs one (on sqlite with no `BEGIN` at all). When two statements must
-agree, open the transaction with SQLAlchemy and read through it with
-`rf.Connection`; rowform has no transaction API of its own.
+agree, `db.begin()` holds one connection in one transaction: it is
+`AsyncEngine.begin()`, yielding an `rf.Connection`.
 
 ```python
 users = await db.fetch_all(sa.select(User).limit(100))      # one-shot
 
-async with db.sa_engine.connect() as sa_conn:
-    await sa_conn.execution_options(isolation_level="REPEATABLE READ")  # postgres: one snapshot
-    async with sa_conn.begin():
-        conn = rf.Connection(db, sa_conn)
-        users = await conn.fetch_all(sa.select(User))
-        posts = await conn.fetch_all(sa.select(Post))         # same snapshot
+async with db.begin(isolation_level="REPEATABLE READ") as conn:  # postgres: one snapshot
+    users = await conn.fetch_all(sa.select(User))
+    posts = await conn.fetch_all(sa.select(Post))             # same snapshot
 ```
 
 Caveat: `db.*` inside that block runs on another pooled connection, outside the
@@ -239,10 +236,9 @@ created = await db.fetch_all(sa.insert(User).values(name="ada").returning(User))
 
 await db.copy_in(User.__table__, rows)              # postgres COPY; rows: list[dict]
 
-async with db.sa_engine.begin() as sa_conn:
-    conn = rf.Connection(db, sa_conn)
+async with db.begin() as conn:
     await conn.execute(sa.update(Account).where(...).values(...))
-    async with sa_conn.begin_nested():              # a savepoint
+    async with conn.begin_nested():                 # a savepoint
         await conn.execute(...)
 ```
 

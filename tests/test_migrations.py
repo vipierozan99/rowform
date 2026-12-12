@@ -25,7 +25,6 @@ import pytest
 import sqlalchemy as sa
 from conftest import (
     PGBOUNCERS,
-    begin,
     bound,
     pg_url,
     pgbouncer_config,
@@ -268,7 +267,7 @@ def runner(context: str, engine: Any, statement: Any, params: dict[str, Any], mo
             if context == "outside":
                 return rows_of(await db.fetch_all(statement, **params))
             if context == "scope":
-                async with begin(db) as conn:
+                async with db.begin() as conn:
                     return rows_of(await conn.fetch_all(statement, **params))
             async with AsyncSession(db.sa_engine) as session, bound(db, session) as conn:
                 return rows_of(await conn.fetch_all(statement, **params))

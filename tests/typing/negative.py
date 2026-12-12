@@ -166,10 +166,9 @@ async def shapes() -> None:
 
     # A `Connection` is not an `Engine`, and not an `AsyncConnection` either: what
     # it does not have is caught before it runs.
-    async with engine.sa_engine.begin() as sa_conn:
-        conn = rf.Connection(engine, sa_conn)
+    async with engine.begin() as conn:
         conn.prepare(sa.select(Author))  # pyright: ignore[reportAttributeAccessIssue]
-        await conn.commit()  # pyright: ignore[reportAttributeAccessIssue]
+        await conn.close()  # pyright: ignore[reportAttributeAccessIssue]
 
         # The connection declares its own overloads rather than inheriting the
         # engine's, so the hot track's row types are pinned on both.

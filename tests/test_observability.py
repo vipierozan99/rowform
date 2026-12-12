@@ -18,7 +18,7 @@ from contextlib import aclosing
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, begin, connect, seed, sqlite_db
+from conftest import Author, seed, sqlite_db
 from sqlalchemy import event
 from sqlalchemy.engine.interfaces import CacheStats
 
@@ -42,7 +42,7 @@ class TestObserver:
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             rows = (await conn.execute(sa.select(Author))).all()
 
         assert [count for _sql, _seconds, count, _cache in seen] == [len(rows)]
@@ -51,7 +51,7 @@ class TestObserver:
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             result = await conn.stream(sa.select(Author).order_by(Author.id), chunk=3)
             names = [a.name async for a in result.scalars()]
 
@@ -96,7 +96,7 @@ class TestObserver:
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             await conn.execute(
                 sa.insert(Author.__table__).values(id=7201, name="ken", active=True)
             )
@@ -110,7 +110,7 @@ class TestObserver:
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             await conn.execute(sa.update(Author.__table__).values(active=True))
             await conn.execute(
                 sa.update(Author.__table__).where(Author.id == sa.bindparam("who")),
@@ -270,7 +270,7 @@ class TestTheObserverIsToldWhatTheCacheDid:
         assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
 
     async def test_inside_a_scope(self, engine, statuses):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             await conn.fetch_all(by_id(1))
             await conn.fetch_one(by_id(2))
             await conn.execute(by_id(3))
@@ -278,7 +278,7 @@ class TestTheObserverIsToldWhatTheCacheDid:
 
     async def test_writes_inside_a_scope(self, engine, statuses):
         sets = [{"id": 8301, "name": "a", "active": True}]
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             for n in (8302, 8303):
                 await conn.execute(sa.insert(Author.__table__).values(id=n, name="a", active=True))
             await conn.execute(sa.insert(Author.__table__), sets)

@@ -18,9 +18,7 @@ from conftest import (
     AUTHORS,
     Author,
     Wide,
-    begin,
     bound,
-    connect,
     engine_at,
     pg_url,
     pgbouncer_config,
@@ -72,7 +70,7 @@ class TestReads:
     async def test_the_same_read_in_a_scope(self, db):
         expected = await core_rows(db, AUTHORS_ABOVE, lo=1)
         for _ in range(REPEATS):
-            async with connect(db) as conn:
+            async with db.connect() as conn:
                 assert as_rows(await conn.fetch_all(AUTHORS_ABOVE, lo=1), Author) == expected
 
     async def test_execute_of_a_select(self, db):
@@ -137,7 +135,7 @@ class TestWrites:
         insert = sa.insert(Author.__table__)
         for _ in range(REPEATS):
             row = new_authors(1)[0]
-            async with begin(db) as conn:
+            async with db.begin() as conn:
                 await conn.execute(insert, row)
                 assert await conn.fetch_one(
                     sa.select(Author.name).where(Author.id == row["id"])
@@ -213,7 +211,7 @@ class TestSQLAlchemysOwnSettings:
 
     async def test_scopes_streams_and_sessions(self, db):
         for _ in range(REPEATS):
-            async with begin(db) as conn:
+            async with db.begin() as conn:
                 assert len(await conn.fetch_all(AUTHORS_ABOVE, lo=0)) >= 4
             assert len([a async for a in db.fetch_iter(AUTHORS_ABOVE, lo=0)]) >= 4
             async with AsyncSession(db.sa_engine) as session, bound(db, session) as conn:
