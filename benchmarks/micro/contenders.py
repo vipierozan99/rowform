@@ -283,8 +283,7 @@ async def flat_rowform(init: ContenderInit) -> tuple[Target, Teardown]:
     stmt = flat_stmt(init.limit)
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(_flat_objs(await conn.fetch_all(stmt)))
 
     return target, sa_engine.dispose
@@ -303,8 +302,7 @@ async def flat_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardown]
     query = engine.prepare(flat_stmt(init.limit))
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(await conn.fetch_all(query))
 
     return target, sa_engine.dispose
@@ -404,8 +402,7 @@ async def join_rowform(init: ContenderInit) -> tuple[Target, Teardown]:
     stmt = join_stmt(init.limit)
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(_join_objs(await conn.fetch_all(stmt)))
 
     return target, sa_engine.dispose
@@ -424,8 +421,7 @@ async def join_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardown]
     query = engine.prepare(join_stmt(init.limit))
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(await conn.fetch_all(query))
 
     return target, sa_engine.dispose
@@ -506,8 +502,7 @@ async def wide_rowform(init: ContenderInit) -> tuple[Target, Teardown]:
     stmt = wide_stmt(init.limit)
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(_wide_objs(await conn.fetch_all(stmt)))
 
     return target, sa_engine.dispose
@@ -526,8 +521,7 @@ async def wide_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardown]
     query = engine.prepare(wide_stmt(init.limit))
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(await conn.fetch_all(query))
 
     return target, sa_engine.dispose
@@ -645,8 +639,7 @@ async def pg_flat_rowform(init: ContenderInit) -> tuple[Target, Teardown]:
     stmt = flat_stmt(init.limit)
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(_flat_objs(await conn.fetch_all(stmt)))
 
     return target, sa_engine.dispose
@@ -665,8 +658,7 @@ async def pg_flat_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardo
     query = engine.prepare(flat_stmt(init.limit))
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(await conn.fetch_all(query))
 
     return target, sa_engine.dispose
@@ -762,8 +754,7 @@ async def pg_join_rowform(init: ContenderInit) -> tuple[Target, Teardown]:
     stmt = join_stmt(init.limit)
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(_join_objs(await conn.fetch_all(stmt)))
 
     return target, sa_engine.dispose
@@ -782,8 +773,7 @@ async def pg_join_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardo
     query = engine.prepare(join_stmt(init.limit))
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(await conn.fetch_all(query))
 
     return target, sa_engine.dispose
@@ -878,8 +868,7 @@ async def pg_wide_rowform(init: ContenderInit) -> tuple[Target, Teardown]:
     stmt = wide_stmt(init.limit)
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(_wide_objs(await conn.fetch_all(stmt)))
 
     return target, sa_engine.dispose
@@ -898,8 +887,7 @@ async def pg_wide_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardo
     query = engine.prepare(wide_stmt(init.limit))
 
     async def target() -> bytes:
-        async with sa_engine.begin() as sa_conn:
-            conn = rf.Connection(engine, sa_conn)
+        async with engine.begin() as conn:
             return dumps(await conn.fetch_all(query))
 
     return target, sa_engine.dispose

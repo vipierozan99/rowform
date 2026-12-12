@@ -218,8 +218,8 @@ async def scopes() -> None:
     # Reads on a Core connection are typed exactly as the engine's — the hot track
     # is the same track wherever it is reached from, and half of why it exists is
     # that the row type survives.
-    async with engine.sa_engine.begin() as sa_conn:
-        conn = rf.Connection(engine, sa_conn)
+    async with engine.begin() as conn:
+        assert_type(conn, rf.Connection)
         assert_type(await conn.fetch_all(sa.select(Author)), list[Author])
         assert_type(await conn.fetch_all(sa.select(Author, Book)), list[tuple[Author, Book]])
         assert_type(await conn.fetch_one(sa.select(Author)), "Author | None")
@@ -241,6 +241,20 @@ async def scopes() -> None:
         assert_type(await conn.scalars(sa.select(Author)), sa.ScalarResult[Any])
         assert_type(await conn.stream(sa.select(Author)), AsyncResult[Any])
         assert_type(await conn.stream_scalars(sa.select(Author)), AsyncScalarResult[Any])
+
+        # The transaction methods are `AsyncConnection`'s, forwarded.
+        assert_type(conn.in_transaction(), bool)
+        async with conn.begin_nested():
+            pass
+
+    async with engine.connect(isolation_level="SERIALIZABLE") as conn:
+        assert_type(conn, rf.Connection)
+        await conn.commit()
+        await conn.rollback()
+
+    # A Core connection the caller opened.
+    async with engine.sa_engine.begin() as sa_conn:
+        assert_type(await rf.Connection(engine, sa_conn).fetch_all(sa.select(Author)), list[Author])
 
     # A read in a session's transaction — the adoption path, so it has to type as
     # any other connection does.

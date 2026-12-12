@@ -34,7 +34,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Tag, begin, seed, sqlite_db
+from conftest import Author, Tag, seed, sqlite_db
 from sqlalchemy import event
 from sqlalchemy.util import await_only
 
@@ -127,7 +127,7 @@ class TestThePoolSurvives:
 
     async def test_a_cancellation_inside_a_transaction(self, engine, names):
         async def in_transaction():
-            async with begin(engine) as conn:
+            async with engine.begin() as conn:
                 await conn.fetch_one(slow_for(engine))
 
         await cancel_after(in_transaction)
@@ -138,7 +138,7 @@ class TestThePoolSurvives:
         interrupted where the cancellation lands, not by a rowform scope."""
 
         async def in_savepoint():
-            async with begin(engine) as conn, conn.sa_connection.begin_nested():
+            async with engine.begin() as conn, conn.begin_nested():
                 await conn.fetch_one(slow_for(engine))
 
         await cancel_after(in_savepoint)
@@ -212,7 +212,7 @@ class TestEverySqliteCallIsInterrupted:
     async def test_a_write_in_a_transaction(self, sqlite_engine):
         insert = sa.text(f"INSERT INTO t_tags (id, book_id, label) SELECT :id, 10, {SLOW_COUNT}")
         await self._cancelled(
-            sqlite_engine, begin, lambda conn: conn.execute(insert, {"id": 900})
+            sqlite_engine, lambda db: db.begin(), lambda conn: conn.execute(insert, {"id": 900})
         )
         assert await sqlite_engine.fetch_all(sa.select(Tag.id).where(Tag.id == 900)) == []
 
@@ -248,7 +248,7 @@ class TestTheLockGoesWithTheConnection:
 
 @asynccontextmanager
 async def _savepoint(engine):
-    async with begin(engine) as conn, conn.sa_connection.begin_nested():
+    async with engine.begin() as conn, conn.begin_nested():
         yield conn
 
 

@@ -201,29 +201,11 @@ async def drop_all(db: rf.Engine, metadata: sa.MetaData) -> None:
 
 
 @asynccontextmanager
-async def begin(db: rf.Engine, **execution_options):
-    """Core's `begin()`, read through rowform: what a service does per request."""
-    async with db.sa_engine.begin() as sa_conn:
-        if execution_options:
-            await sa_conn.execution_options(**execution_options)
-        yield rf.Connection(db, sa_conn)
-
-
-@asynccontextmanager
 async def bound(db: rf.Engine, target):
     """rowform on a connection somebody else opened: an `AsyncConnection`, or the
     one an `AsyncSession` is using."""
     conn = target if isinstance(target, AsyncConnection) else await target.connection()
     yield rf.Connection(db, conn)
-
-
-@asynccontextmanager
-async def connect(db: rf.Engine, **execution_options):
-    """Core's `connect()`, read through rowform: commit-as-you-go."""
-    async with db.sa_engine.connect() as sa_conn:
-        if execution_options:
-            await sa_conn.execution_options(**execution_options)
-        yield rf.Connection(db, sa_conn)
 
 
 # --------------------------------------------------------------------------

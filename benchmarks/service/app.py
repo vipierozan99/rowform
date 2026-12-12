@@ -138,8 +138,7 @@ async def noop() -> Response:
 @app.get("/sqlite-flat-rowform")
 async def sqlite_flat_rowform(limit: int = Query(default=DEFAULT_LIMIT)) -> Response:
     query = select(User).where(User.is_active == True).where(User.id > 100).limit(limit)
-    async with app.state.rf_sa_engine.begin() as sa_conn:
-        conn = rf.Connection(app.state.rowform, sa_conn)
+    async with app.state.rowform.begin() as conn:
         rows = await conn.fetch_all(query)
     return Response(content=orjson.dumps(rows), media_type=JSON)
 
@@ -213,8 +212,7 @@ async def sqlite_join_rowform(limit: int = Query(default=DEFAULT_LIMIT)) -> Resp
         .where(Post.score > 100)
         .limit(limit)
     )
-    async with app.state.rf_sa_engine.begin() as sa_conn:
-        conn = rf.Connection(app.state.rowform, sa_conn)
+    async with app.state.rowform.begin() as conn:
         pairs = await conn.fetch_all(query)
     payload = [{"author": author, "post": post} for author, post in pairs]
     return Response(content=orjson.dumps(payload), media_type=JSON)
@@ -284,8 +282,7 @@ async def sqlite_join_sqlalchemy_orm(limit: int = Query(default=DEFAULT_LIMIT)) 
 @app.get("/postgres-flat-rowform")
 async def postgres_flat_rowform(limit: int = Query(default=DEFAULT_LIMIT)) -> Response:
     query = select(User).where(User.is_active == True).where(User.id > 100).limit(limit)
-    async with app.state.pg_rf_sa_engine.begin() as sa_conn:
-        conn = rf.Connection(app.state.pg_rowform, sa_conn)
+    async with app.state.pg_rowform.begin() as conn:
         rows = await conn.fetch_all(query)
     return Response(content=orjson.dumps(rows), media_type=JSON)
 
@@ -349,8 +346,7 @@ async def postgres_join_rowform(limit: int = Query(default=DEFAULT_LIMIT)) -> Re
         .where(Post.score > 100)
         .limit(limit)
     )
-    async with app.state.pg_rf_sa_engine.begin() as sa_conn:
-        conn = rf.Connection(app.state.pg_rowform, sa_conn)
+    async with app.state.pg_rowform.begin() as conn:
         pairs = await conn.fetch_all(query)
     payload = [{"author": author, "post": post} for author, post in pairs]
     return Response(content=orjson.dumps(payload), media_type=JSON)

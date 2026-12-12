@@ -5,8 +5,8 @@ as SQLAlchemy's do: `execute()` hands rowform's hydrated rows to SQLAlchemy's ow
 `Result` (`result.py`). Methods spelled `fetch_*` are rowform's and return plain
 hydrated objects with no `Row`.
 
-The connection, its transaction and its lifetime are the caller's: there is no
-`begin()` or `commit()` here, because `AsyncConnection` already has them.
+The connection and its lifetime are the caller's (or `Engine.connect()`'s); the
+few transaction methods here are `AsyncConnection`'s, forwarded under its names.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from sqlalchemy.engine import Result, ScalarResult
-    from sqlalchemy.ext.asyncio import AsyncConnection
+    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncTransaction
 
 # One type variable per selected entity — the same per-arity overloads the engine
 # carries, because the hot track's exact typing is half of why it exists.
@@ -62,6 +62,21 @@ class Connection:
         them on its own handle at any time.
         """
         return self.sa_connection.sync_connection.get_execution_options()  # pyright: ignore[reportOptionalMemberAccess]
+
+    # --- the transaction, as `AsyncConnection` spells it ----------------------
+
+    def begin_nested(self) -> AsyncTransaction:
+        """A SAVEPOINT: `async with conn.begin_nested():`."""
+        return self.sa_connection.begin_nested()
+
+    async def commit(self) -> None:
+        await self.sa_connection.commit()
+
+    async def rollback(self) -> None:
+        await self.sa_connection.rollback()
+
+    def in_transaction(self) -> bool:
+        return self.sa_connection.in_transaction()
 
     # --- compatibility track -------------------------------------------------
 

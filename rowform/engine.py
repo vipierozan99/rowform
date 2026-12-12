@@ -3,7 +3,8 @@
 SQLAlchemy owns the pool, the transactions, the schema and every statement:
 rowform executes through `AsyncConnection`, as Core code does, and builds
 dataclasses from the rows Core has decoded. That is what lets a read run inside a
-caller's own transaction, on the `AsyncConnection` it opened (`rf.Connection`).
+caller's own transaction, on the `AsyncConnection` it opened (`rf.Connection`);
+`begin()` and `connect()` are `AsyncEngine`'s, read through rowform.
 rowform never opens or disposes the engine.
 """
 
@@ -339,6 +340,27 @@ class Engine:
         if observer is not None:
             observer(label, perf_counter() - start, copied, None)
         return copied
+
+    # --- connections ------------------------------------------------------
+
+    @asynccontextmanager
+    async def connect(self, **execution_options: Any) -> AsyncIterator[Connection]:
+        """`AsyncEngine.connect()`, read through rowform: commit-as-you-go, the first
+        statement autobegins and leaving without `commit()` rolls back.
+        `execution_options` reach `AsyncConnection.execution_options()`.
+        """
+        async with self.sa_engine.connect() as sa_conn:
+            if execution_options:
+                await sa_conn.execution_options(**execution_options)
+            yield Connection(self, sa_conn)
+
+    @asynccontextmanager
+    async def begin(self, **execution_options: Any) -> AsyncIterator[Connection]:
+        """`AsyncEngine.begin()`, read through rowform: commits on a clean exit, rolls
+        back on an exception.
+        """
+        async with self.connect(**execution_options) as conn, conn.sa_connection.begin():
+            yield conn
 
     # --- COPY on the driver connection ----------------------------------------
 

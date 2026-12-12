@@ -91,26 +91,31 @@ existing code move over a query at a time.
 
 ## Transactions
 
-rowform has no transaction API of its own: open the `AsyncConnection` with
-SQLAlchemy and read through it.
+`db.begin()` and `db.connect()` are `AsyncEngine`'s, yielding an `rf.Connection`;
+the transaction, `BEGIN`, `COMMIT` and `SAVEPOINT` are SQLAlchemy's.
 
 ```python
 users = await db.fetch_all(stmt)          # one-shot: a pooled connection, one statement
 
-async with db.sa_engine.begin() as sa_conn:   # SQLAlchemy's transaction
-    conn = rf.Connection(db, sa_conn)
+async with db.begin() as conn:            # commit on exit, rollback on error
     await conn.execute(sa.update(Account).where(...))
     rows = await conn.fetch_all(sa.select(Account))
-    async with sa_conn.begin_nested():        # a savepoint
+    async with conn.begin_nested():       # a savepoint
         ...
+
+async with db.connect() as conn:          # commit-as-you-go, like AsyncConnection
+    await conn.execute(sa.insert(User).values(name="ada"))
+    await conn.commit()
 ```
 
-`rf.Connection` takes a connection from the engine `db` wraps, or from an
-`execution_options()` copy of it, and refuses any other. A one-shot
+On a connection you opened yourself, `rf.Connection(db, sa_conn)` does the same; it
+takes one from the engine `db` wraps, or from an `execution_options()` copy of it,
+and refuses any other. A one-shot
 `fetch_all`/`fetch_one` on a `SELECT` runs in a transaction as Core runs one,
 except on sqlite, where rowform sends no `BEGIN` before it: one statement, one
 snapshot. A read that needs a transaction or an isolation level goes through a
-connection.
+connection: `db.begin(isolation_level="REPEATABLE READ")`. Inside one, `db.fetch_*`
+runs on another pooled connection, outside its transaction.
 
 On aiosqlite, wrapping an engine registers SQLAlchemy's documented pysqlite recipe
 on it (`isolation_level=None` plus an explicit `BEGIN`), without which savepoints

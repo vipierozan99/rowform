@@ -14,7 +14,7 @@ from functools import partial
 
 import pytest
 import sqlalchemy as sa
-from conftest import connect, create_all, drop_all, engine_at, pg_url, sqlite_url
+from conftest import create_all, drop_all, engine_at, pg_url, sqlite_url
 
 SERIAL = sa.Table(
     "t_prepared_serial",
@@ -197,9 +197,9 @@ class TestAnExplicitReturning:
         expected = await _core(db, statement, MANY)
 
         async def run():
-            async with connect(db) as conn:
+            async with db.connect() as conn:
                 rows = [tuple(row) for row in await conn.execute(db.prepare(statement), MANY)]
-                await conn.sa_connection.rollback()
+                await conn.rollback()
             return rows
 
         assert await _ours(db, run) == expected

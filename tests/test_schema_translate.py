@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import begin, bound, create_all, drop_all, engine_at, pg_url, sqlite_url
+from conftest import bound, create_all, drop_all, engine_at, pg_url, sqlite_url
 from sqlalchemy.engine.interfaces import CacheStats
 
 #: Declared in a schema that does not exist; every test reaches it through a map.
@@ -84,7 +84,7 @@ class TestTheEnginesMap:
 
 class TestAScopesMap:
     async def test_set_where_the_scope_opens(self, plain):
-        async with begin(plain, schema_translate_map=HOME) as conn:
+        async with plain.begin(schema_translate_map=HOME) as conn:
             assert await conn.fetch_all(ALL) == [(1, "a"), (2, "b")]
             await conn.execute(sa.insert(ITEMS).values(id=3, name="c"))
             assert (await conn.execute(ALL)).all() == [(1, "a"), (2, "b"), (3, "c")]
@@ -98,7 +98,7 @@ class TestAScopesMap:
     async def test_a_query_hoisted_without_the_map_takes_the_scopes(self, plain):
         """It runs as its statement, which Core translates where it runs."""
         hoisted = plain.prepare(ALL)
-        async with begin(plain, schema_translate_map=HOME) as conn:
+        async with plain.begin(schema_translate_map=HOME) as conn:
             assert await conn.fetch_all(hoisted) == [(1, "a"), (2, "b")]
 
 
@@ -123,11 +123,11 @@ class TestOneStatementManyMaps:
     async def test_with_and_without_a_map_are_two_statements(self, plain):
         """Compiled with a map the SQL holds a placeholder, without one the schema:
         the two must not share a cache entry."""
-        async with begin(plain, schema_translate_map=HOME) as conn:
+        async with plain.begin(schema_translate_map=HOME) as conn:
             assert len(await conn.fetch_all(ALL)) == 2
         with pytest.raises(sa.exc.DBAPIError):
             await plain.fetch_all(ALL)
-        async with begin(plain, schema_translate_map=HOME) as conn:
+        async with plain.begin(schema_translate_map=HOME) as conn:
             assert len(await conn.fetch_all(ALL)) == 2
 
     async def test_two_maps_share_one_compiled_statement(self, plain):
@@ -136,7 +136,7 @@ class TestOneStatementManyMaps:
         seen: list[object] = []
         plain.observer = lambda sql, seconds, rows, cache: seen.append(cache)
         for target in (None, plain.dialect.default_schema_name, None):
-            async with begin(plain, schema_translate_map={"tenant": target}) as conn:
+            async with plain.begin(schema_translate_map={"tenant": target}) as conn:
                 assert len(await conn.fetch_all(ALL)) == 2
         assert seen[1:] == [CacheStats.CACHE_HIT, CacheStats.CACHE_HIT]
 
@@ -178,7 +178,7 @@ class TestWhichMapWins:
                     return [tuple(row) for row in await conn.execute(statement)]
 
             async def scoped():
-                async with begin(db, **scope) as conn:
+                async with db.begin(**scope) as conn:
                     return await conn.fetch_all(statement)
 
             expected = await _outcome(core)
@@ -211,7 +211,7 @@ class TestCopyIn:
         assert await mapped.fetch_all(sa.select(REAL.c.id)) == [1, 2, 3]
 
     async def test_a_connections_map_over_the_engines(self, mapped, elsewhere):
-        async with begin(mapped, schema_translate_map={"tenant": "rf_elsewhere"}) as conn:
+        async with mapped.begin(schema_translate_map={"tenant": "rf_elsewhere"}) as conn:
             await conn.copy_in(ITEMS, [{"id": 3, "name": "c"}])
         assert await mapped.fetch_all(sa.select(elsewhere.c.id)) == [3]
         assert await mapped.fetch_all(sa.select(REAL.c.id)) == [1, 2]

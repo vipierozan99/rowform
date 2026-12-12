@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Book, Tag, begin, connect, seed, sqlite_db
+from conftest import Author, Book, Tag, seed, sqlite_db
 
 import rowform as rf
 
@@ -26,14 +26,14 @@ def count_authors():
 
 class TestAtomicity:
     async def test_commit_persists_every_statement(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             await conn.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
             await conn.execute(sa.insert(Author.__table__).values(id=51, name="y", active=True))
         assert await engine.fetch_one(count_authors()) == 6
 
     async def test_an_exception_rolls_the_whole_block_back(self, engine):
         with pytest.raises(Boom):
-            async with begin(engine) as conn:
+            async with engine.begin() as conn:
                 await conn.execute(
                     sa.insert(Author.__table__).values(id=50, name="x", active=True)
                 )
@@ -42,7 +42,7 @@ class TestAtomicity:
 
     async def test_the_exception_is_not_swallowed(self, engine):
         with pytest.raises(Boom):
-            async with begin(engine):
+            async with engine.begin():
                 raise Boom
 
 
@@ -53,47 +53,47 @@ class TestConnectIsCommitAsYouGo:
     is what a SQLAlchemy user expects."""
 
     async def test_without_commit_the_write_is_discarded(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             await conn.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
         assert await engine.fetch_one(count_authors()) == 4
 
     async def test_with_commit_it_persists(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             await conn.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
-            await conn.sa_connection.commit()
+            await conn.commit()
         assert await engine.fetch_one(count_authors()) == 5
 
     async def test_rollback_discards_explicitly(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             await conn.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
-            await conn.sa_connection.rollback()
+            await conn.rollback()
             assert await conn.fetch_one(count_authors()) == 4
 
     async def test_the_first_statement_autobegins(self, engine):
-        async with connect(engine) as conn:
-            assert conn.sa_connection.in_transaction() is False
+        async with engine.connect() as conn:
+            assert conn.in_transaction() is False
             await conn.fetch_all(sa.select(Author))
-            assert conn.sa_connection.in_transaction() is True
+            assert conn.in_transaction() is True
 
     async def test_a_stream_autobegins_like_any_other_first_statement(self, engine):
         """`fetch_iter` returns its iterator rather than awaiting, so it was the
         one statement that left the scope untransacted — and a `commit()` after
         it then had nothing to end."""
-        async with connect(engine) as conn:
-            assert conn.sa_connection.in_transaction() is False
+        async with engine.connect() as conn:
+            assert conn.in_transaction() is False
             async for _row in conn.fetch_iter(sa.select(Author), chunk=2):
                 break
-            assert conn.sa_connection.in_transaction() is True
+            assert conn.in_transaction() is True
 
 
 class TestVisibility:
     async def test_reads_its_own_uncommitted_writes(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             await conn.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
             assert await conn.fetch_one(count_authors()) == 5
 
     async def test_invisible_to_other_connections_until_commit(self, engine):
-        async with begin(engine) as tx:
+        async with engine.begin() as tx:
             await tx.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
             async with engine.sa_engine.connect() as other:
                 count = await other.exec_driver_sql("SELECT count(*) FROM t_authors")
@@ -102,19 +102,19 @@ class TestVisibility:
 
 class TestReadsInsideScopes:
     async def test_fetch_all_hydrates_models(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             authors = await conn.fetch_all(sa.select(Author).order_by(Author.id))
         assert [a.name for a in authors] == ["ada", "brian", "carol", "dan"]
 
     async def test_joins_work_inside_a_scope(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             rows = await conn.fetch_all(
                 sa.select(Author, Book).outerjoin(Book).order_by(Author.id, Book.id)
             )
         assert {a.name: b for a, b in rows}["dan"] is None
 
     async def test_fetch_one(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             assert (await conn.fetch_one(sa.select(Author).order_by(Author.id))).name == "ada"
             assert await conn.fetch_one(count_authors()) == 4
 
@@ -122,12 +122,12 @@ class TestReadsInsideScopes:
         statement = sa.select(Author).order_by(Author.id)
         await engine.fetch_all(statement)
         planned = engine.cached_statements
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             await conn.fetch_all(statement)
         assert engine.cached_statements == planned, "the scope planned the statement again"
 
     async def test_execute_with_a_list_is_an_executemany(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             result = await conn.execute(
                 sa.insert(Tag.__table__),
                 [{"id": 400 + i, "book_id": 10, "label": "l"} for i in range(3)],
@@ -138,17 +138,17 @@ class TestReadsInsideScopes:
 
 class TestSavepoints:
     async def test_a_nested_block_reports_itself(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             assert conn.sa_connection.in_nested_transaction() is False
-            async with conn.sa_connection.begin_nested() as sp:
+            async with conn.begin_nested() as sp:
                 assert conn.sa_connection.in_nested_transaction() is True
                 assert sp.is_active is True
 
     async def test_inner_failure_keeps_the_outer_work(self, engine):
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             await conn.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
             with pytest.raises(Boom):
-                async with conn.sa_connection.begin_nested():
+                async with conn.begin_nested():
                     await conn.execute(
                         sa.insert(Author.__table__).values(id=51, name="y", active=True)
                     )
@@ -157,14 +157,14 @@ class TestSavepoints:
         assert await engine.fetch_one(count_authors()) == 5
 
     async def test_inner_success_is_kept(self, engine):
-        async with begin(engine) as conn, conn.sa_connection.begin_nested():
+        async with engine.begin() as conn, conn.begin_nested():
             await conn.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
         assert await engine.fetch_one(count_authors()) == 5
 
     async def test_outer_failure_discards_a_released_savepoint(self, engine):
         with pytest.raises(Boom):
-            async with begin(engine) as conn:
-                async with conn.sa_connection.begin_nested():
+            async with engine.begin() as conn:
+                async with conn.begin_nested():
                     await conn.execute(
                         sa.insert(Author.__table__).values(id=50, name="x", active=True)
                     )
@@ -172,13 +172,31 @@ class TestSavepoints:
         assert await engine.fetch_one(count_authors()) == 4
 
     async def test_an_explicit_savepoint_rollback(self, engine):
-        async with begin(engine) as conn:
-            async with conn.sa_connection.begin_nested() as sp:
+        async with engine.begin() as conn:
+            async with conn.begin_nested() as sp:
                 await conn.execute(
                     sa.insert(Author.__table__).values(id=50, name="x", active=True)
                 )
                 await sp.rollback()
             assert await conn.fetch_one(count_authors()) == 4
+
+
+class TestScopeOptions:
+    """Options are SQLAlchemy's `execution_options`, so what a backend will and
+    will not honour is SQLAlchemy's answer rather than a table maintained here."""
+
+    async def test_an_unknown_isolation_level_is_refused(self, sqlite_engine):
+        with pytest.raises(sa.exc.ArgumentError, match="[Ii]nvalid value"):
+            async with sqlite_engine.begin(isolation_level="NONSENSE"):
+                pass
+
+    async def test_a_level_sqlite_has_is_accepted(self, sqlite_engine):
+        async with sqlite_engine.begin(isolation_level="SERIALIZABLE") as conn:
+            assert conn.in_transaction() is True
+
+    async def test_no_options_is_a_plain_block(self, sqlite_engine):
+        async with sqlite_engine.begin() as conn:
+            assert conn.sa_connection.in_nested_transaction() is False
 
 
 class TestSqliteBeginCost:
@@ -206,7 +224,7 @@ class TestSqliteBeginCost:
             return await original(self, fn, *args, **kwargs)
 
         monkeypatch.setattr(aiosqlite.Connection, "_execute", record)
-        async with begin(sqlite_engine) as conn:
+        async with sqlite_engine.begin() as conn:
             await conn.fetch_all(sa.select(Author))
 
         select = next(i for i, hop in enumerate(hops) if "SELECT" in hop)
@@ -227,7 +245,7 @@ class TestSqliteBeginCost:
             return await original(self, fn, *args, **kwargs)
 
         monkeypatch.setattr(aiosqlite.Connection, "_execute", record)
-        async with begin(second) as conn:
+        async with second.begin() as conn:
             await conn.fetch_all(sa.select(Author))
 
         assert [hop for hop in hops if "BEGIN" in hop] == ["execute BEGIN"], hops
@@ -252,9 +270,9 @@ class TestSqliteEnginesThatShareAPool:
         engines = [rf.Engine(engine) for engine in wrap[order]]
         try:
             for db in engines:
-                async with begin(db) as conn:
+                async with db.begin() as conn:
                     assert len(await conn.fetch_all(sa.select(Author))) == 4
-                    async with conn.sa_connection.begin_nested() as savepoint:
+                    async with conn.begin_nested() as savepoint:
                         await conn.execute(sa.delete(Author.__table__))
                         await savepoint.rollback()
                     assert len(await conn.fetch_all(sa.select(Author))) == 4
@@ -266,17 +284,22 @@ class TestSqliteEnginesThatShareAPool:
 
 
 class TestTheConnectionSurface:
-    """What a `Connection` reads, on the caller's `AsyncConnection` and its options."""
+    """What a `Connection` passes through to the `AsyncConnection` under it."""
 
     async def test_scalar_is_the_first_column_of_the_first_row(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             assert await conn.scalar(sa.select(Author.name).order_by(Author.id)) == "ada"
             assert await conn.scalar(sa.select(Author.name).where(Author.id == 99)) is None
+
+    async def test_begin_is_sqlalchemys_own_transaction(self, engine):
+        async with engine.connect() as conn, conn.sa_connection.begin():
+            await conn.execute(sa.insert(Author.__table__).values(id=9, name="i", active=True))
+        assert await engine.fetch_all(sa.select(Author.name).where(Author.id == 9)) == ["i"]
 
     async def test_execution_options_reach_the_next_statement(self, engine):
         """A schema map that points the default schema somewhere that does not exist
         makes the next read fail: the option was read, not merely stored."""
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             await conn.sa_connection.execution_options(schema_translate_map={None: "nowhere"})
             with pytest.raises(sa.exc.DBAPIError):
                 await conn.fetch_all(sa.select(Author))
@@ -293,7 +316,7 @@ class TestTheScopeSendsThisStatementsValues:
     literals, not those of the cached compile it shares a shape with."""
 
     async def test_the_hot_track(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             for who, name in [(1, "ada"), (2, "brian")]:
                 assert await conn.fetch_all(_who(), who=who) == [name]
                 assert await conn.fetch_all(_who(who)) == [name]
@@ -302,7 +325,7 @@ class TestTheScopeSendsThisStatementsValues:
             assert await conn.fetch_one(_who(99)) is None
 
     async def test_the_compatibility_track(self, engine):
-        async with connect(engine) as conn:
+        async with engine.connect() as conn:
             for who, name in [(1, "ada"), (2, "brian")]:
                 assert await conn.scalar(_who(), {"who": who}) == name
                 assert await conn.scalar(_who(), who=who) == name
@@ -318,7 +341,7 @@ class TestTheScopeSendsThisStatementsValues:
 
     async def test_the_writes(self, engine):
         rename = sa.update(Author.__table__).where(Author.id == sa.bindparam("who"))
-        async with begin(engine) as conn:
+        async with engine.begin() as conn:
             await conn.execute(rename.values(name="x"), {"who": 1})
             await conn.execute(sa.update(Author.__table__).where(Author.id == 2).values(name="y"))
             await conn.execute(sa.update(Author.__table__).where(Author.id == 3).values(name="z"))

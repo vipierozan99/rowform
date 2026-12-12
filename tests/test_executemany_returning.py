@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, begin, connect, create_all, drop_all, engine_at, pg_url, sqlite_url
+from conftest import Author, create_all, drop_all, engine_at, pg_url, sqlite_url
 
 ITEMS = sa.Table(
     "t_many_returning",
@@ -61,9 +61,9 @@ async def _ours(db, statement, parameters):
     seen: list[str] = []
     db.observer = lambda sql, seconds, rows, cache: seen.append(sql)
     try:
-        async with connect(db) as conn:
+        async with db.connect() as conn:
             rows = [tuple(row) for row in await conn.execute(statement, parameters)]
-            await conn.sa_connection.rollback()
+            await conn.rollback()
     finally:
         db.observer = None
     return rows, seen
@@ -143,7 +143,7 @@ class TestUnderASchemaMap:
     async def test_the_batches_are_translated(self, db):
         elsewhere = ITEMS.to_metadata(sa.MetaData(), schema="tenant")
         statement = sa.insert(elsewhere).returning(elsewhere.c.name)
-        async with begin(db, schema_translate_map={"tenant": None}) as conn:
+        async with db.begin(schema_translate_map={"tenant": None}) as conn:
             rows = (await conn.execute(statement, NAMES)).all()
         assert sorted(rows) == [("a",), ("b",), ("c",), ("d",), ("e",)]
 
@@ -169,9 +169,9 @@ class TestThePageSize:
         seen: list[str] = []
         db.observer = lambda sql, seconds, rows, cache: seen.append(sql)
         try:
-            async with connect(db, **scope) as conn:
+            async with db.connect(**scope) as conn:
                 await conn.execute(statement, NAMES)
-                await conn.sa_connection.rollback()
+                await conn.rollback()
         finally:
             db.observer = None
         sent: list[str] = []
