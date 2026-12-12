@@ -39,6 +39,29 @@ class TestObserver:
         assert 0 <= seconds < 10
         assert count == len(rows)
 
+    async def test_a_read_through_execute_reports_its_row_count(self, engine):
+        seen: list[tuple[str, float, int | None]] = []
+        engine.observer = lambda *call: seen.append(call)
+
+        async with engine.connect() as conn:
+            rows = (await conn.execute(sa.select(Author))).all()
+
+        assert [count for _sql, _seconds, count, _cache in seen] == [len(rows)]
+
+    async def test_a_drained_stream_reports_its_total_once(self, engine):
+        seen: list[tuple[str, float, int | None]] = []
+        engine.observer = lambda *call: seen.append(call)
+
+        async with engine.connect() as conn:
+            result = await conn.stream(sa.select(Author).order_by(Author.id), chunk=3)
+            names = [a.name async for a in result.scalars()]
+
+        assert len(seen) == 1
+        sql, seconds, count, _cache = seen[0]
+        assert "t_authors" in sql
+        assert 0 <= seconds < 10
+        assert count == len(names) == 4
+
     async def test_a_write_reports_none_for_the_row_count(self, engine):
         """`execute()` already returns the driver's own report, which is a rowcount
         on some drivers and a status tag on others; the observer does not

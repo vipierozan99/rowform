@@ -45,7 +45,9 @@ class TestAOneShotSelect:
         seen = autocommitted(sqlite_engine)
         assert [r.name for r in await sqlite_engine.fetch_all(BY_NAME)] == NAMES
         assert (await sqlite_engine.fetch_one(BY_NAME)).name == NAMES[0]
-        assert seen == [True, True]
+        prepared = sqlite_engine.prepare(BY_NAME)
+        assert [r.name for r in await sqlite_engine.fetch_all(prepared)] == NAMES
+        assert seen == [True, True, True]
 
     async def test_everything_else_keeps_its_transaction(self, sqlite_engine):
         engine = sqlite_engine
