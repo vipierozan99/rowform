@@ -104,14 +104,14 @@ def _as_rows(plan: Plan, hydrated: list[Any]) -> list[Any]:
     return [(item,) for item in hydrated]
 
 
-def result_for(plan: Plan, metadata: Any, hydrated: list[Any]) -> _Result:
+def result_for(plan: Plan, metadata: Any, hydrated: list[Any], rowcount: int) -> _Result:
     # A lone slot that could be `None` but is not in this batch keeps the scalar
     # source, so `.scalars()` builds no `Row`; `None in` is a C-level scan.
     scalars = not plan.wrap and (_scalar_source(plan) or None not in hydrated)
     return _Result(
         metadata,
         iter(hydrated if plan.wrap or scalars else [(item,) for item in hydrated]),
-        len(hydrated),
+        rowcount,
         _source_supports_scalars=scalars,
     )
 
