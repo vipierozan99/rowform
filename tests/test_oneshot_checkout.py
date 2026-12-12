@@ -1,20 +1,8 @@
-"""The one-shot reads check out from the pool directly, and a dead connection is
-retired rather than handed to the next caller.
-
-`Engine.fetch_all` needs a pooled connection and nothing else, and it used to
-take one through `sa_engine.connect()`: a `Connection`, an `AsyncConnection`,
-three greenlet crossings and the `engine_connect` event per read. On a one-row
-read that costs as much again as the pool checkout itself (`engine.py`,
-`_direct_connection`). `Pool.connect()` keeps the pool and skips the rest.
-
-What it skips is the gate: anything that listens on `engine_connect` —
-`execution_options(isolation_level=...)` above all — turns the direct checkout
-off, per call, so a caller's engine configuration is never silently bypassed.
-
-The third thing here is older than the optimisation and was found while
-building it: rowform runs statements on the driver connection, so SQLAlchemy
-never sees a driver exception and never runs `is_disconnect`. A dead connection
-went back into the pool. Both checkouts now ask the dialect, and invalidate.
+"""A one-shot SELECT fetched whole runs outside a transaction where the driver
+allows it: on sqlite, which already runs a statement on its own unless `BEGIN` is
+sent, rowform's `BEGIN` listener is told not to send one
+(`sa_engine.execution_options(**driver.autocommit)`, the caller's engine and pool).
+On postgres it runs in Core's transaction, as everything else does everywhere.
 """
 
 from __future__ import annotations
@@ -23,7 +11,6 @@ import pytest
 import sqlalchemy as sa
 from conftest import AUTHORS, Author, engine_at, pg_url, seed, sqlite_url
 from sqlalchemy import event
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 import rowform as rf
 
@@ -39,63 +26,45 @@ def url(request):
     return pg_url(request.getfixturevalue("pg_dsn"), request.param)
 
 
-@pytest.fixture
-def sa_calls(monkeypatch):
-    """Every `AsyncEngine.connect()` a read went through. The ordinary checkout
-    always makes one (`AsyncEngine.begin()` opens with it too); the direct one
-    never does."""
-    calls: list[str] = []
-    original = AsyncEngine.connect
+def autocommitted(db: rf.Engine) -> list[bool]:
+    """Per statement sent, whether it ran on a connection with the driver's
+    autocommit options."""
+    seen: list[bool] = []
+    wanted = db.driver.autocommit
 
-    def record(self, *args, **kwargs):
-        calls.append("connect")
-        return original(self, *args, **kwargs)
+    def record(conn, *_args) -> None:
+        options = conn.get_execution_options()
+        seen.append(all(options.get(k) == v for k, v in wanted.items()))
 
-    monkeypatch.setattr(AsyncEngine, "connect", record)
-    return calls
+    event.listen(db.sa_engine.sync_engine, "before_cursor_execute", record)
+    return seen
 
 
-class TestTheDirectCheckout:
-    async def test_a_one_shot_select_builds_no_sqlalchemy_connection(self, engine, sa_calls):
-        rows = await engine.fetch_all(BY_NAME)
-        one = await engine.fetch_one(BY_NAME)
-        assert [r.name for r in rows] == NAMES
-        assert one is not None and one.name == NAMES[0]
-        assert sa_calls == []
+class TestAOneShotSelect:
+    async def test_runs_without_a_transaction_on_sqlite(self, sqlite_engine):
+        seen = autocommitted(sqlite_engine)
+        assert [r.name for r in await sqlite_engine.fetch_all(BY_NAME)] == NAMES
+        assert (await sqlite_engine.fetch_one(BY_NAME)).name == NAMES[0]
+        prepared = sqlite_engine.prepare(BY_NAME)
+        assert [r.name for r in await sqlite_engine.fetch_all(prepared)] == NAMES
+        assert seen == [True, True, True]
 
-    async def test_everything_else_still_takes_the_ordinary_one(self, engine, sa_calls):
-        # A stream: psycopg's server-side cursor needs the transaction.
+    async def test_everything_else_keeps_its_transaction(self, sqlite_engine):
+        engine = sqlite_engine
+        seen = autocommitted(engine)
         assert [r.name async for r in engine.fetch_iter(BY_NAME)] == NAMES
-        assert sa_calls == ["connect"]
-        # A write with RETURNING: it has to commit.
-        del sa_calls[:]
-        inserted = await engine.fetch_all(
+        await engine.fetch_all(
             sa.insert(Author).values(id=99, name="zed", active=True).returning(Author)
         )
-        assert [r.name for r in inserted] == ["zed"]
-        assert sa_calls == ["connect"]
-        # The compatibility track is SQLAlchemy's to the letter, scope included.
-        del sa_calls[:]
         assert (await engine.execute(BY_NAME)).scalars().first().name == NAMES[0]
-        assert sa_calls == ["connect"]
+        async with engine.begin() as conn:
+            await conn.fetch_all(BY_NAME)
+        assert seen == [False] * 4
 
-    async def test_the_pool_still_sees_the_checkout(self, engine):
-        """`pool_pre_ping`, `pool_recycle` and the pool events all live behind
-        `checkout`; the direct path keeps that half and skips only the engine's."""
-        checkouts: list[object] = []
-        event.listen(engine.sa_engine.sync_engine.pool, "checkout", lambda *a: checkouts.append(a))
-        await engine.fetch_all(BY_NAME)
-        assert len(checkouts) == 1
-
-    async def test_on_sqlite_the_select_is_the_only_driver_round_trip(
-        self, sqlite_engine, monkeypatch
-    ):
-        """The wire-level form of the claim, in the style of
-        `test_transactions.py::TestSqliteBeginCost`: the statement and its
-        `fetchall` are the only hops to the worker thread before the connection
-        goes back — no `BEGIN`, no `cursor()`/`close()` dance. The one hop after
-        is SQLAlchemy's reset-on-return (`pool_reset_on_return`), which is the
-        caller's engine setting and not rowform's to skip."""
+    async def test_on_sqlite_no_begin_is_sent(self, sqlite_engine, monkeypatch):
+        """The wire-level form, in the style of
+        `test_transactions.py::TestSqliteBeginCost`: the hops to aiosqlite's worker
+        thread are Core's cursor and statement and the reset on return, no `BEGIN`."""
         import aiosqlite
 
         hops: list[str] = []
@@ -108,125 +77,26 @@ class TestTheDirectCheckout:
 
         monkeypatch.setattr(aiosqlite.Connection, "_execute", record)
         await sqlite_engine.fetch_all(BY_NAME)
-        assert hops[0].startswith("execute SELECT") and hops[1] == "fetchall", hops
-        assert hops[2:] in ([], ["rollback"]), hops
+        assert any(hop.startswith("execute SELECT") for hop in hops), hops
+        assert not any("BEGIN" in hop for hop in hops), hops
 
-
-class TestTheGate:
-    async def test_engine_execution_options_turn_it_off(self, url, sa_calls):
-        """`execution_options(isolation_level=...)` is an `engine_connect`
-        listener; a read that skipped it would run at the wrong level."""
-        base = create_async_engine(url)
-        try:
-            db = rf.Engine(base.execution_options(isolation_level="SERIALIZABLE"))
-            await seed(db)
-            del sa_calls[:]
-            assert [r.name for r in await db.fetch_all(BY_NAME)] == NAMES
-            assert sa_calls == ["connect"]
-        finally:
-            await base.dispose()
-
-    async def test_a_listener_registered_after_wrapping_turns_it_off(self, url, sa_calls):
-        """The gate is read per call, not at `rf.Engine()`: a caller's own
-        `engine_connect` listener runs for one-shots too."""
-        async with engine_at(url) as db:
-            await seed(db)
-            seen: list[object] = []
-            event.listen(db.sa_engine.sync_engine, "engine_connect", seen.append)
-            del sa_calls[:]
-            await db.fetch_all(BY_NAME)
-            assert sa_calls == ["connect"] and len(seen) == 1
-
-
-class TestPsycopgOneShotsSendNoTransaction:
-    """psycopg's connection is transactional by default, so before
-    `PsycopgDriver.autocommit` a "no transaction" one-shot was `BEGIN`, `SELECT`,
-    then the pool's `ROLLBACK` — the same three round trips as a scope. The
-    server's own transaction status is the witness: IDLE means no `BEGIN` went
-    out, and psycopg's reset skips the `ROLLBACK` when it finds IDLE."""
-
-    @pytest.fixture
-    def recording(self):
+    async def test_on_psycopg_it_runs_in_cores_transaction(self, pg_dsn):
+        """psycopg's server status is the witness. In autocommit psycopg would keep a
+        prepared statement a migration made stale (`test_prepared_statements.py`)."""
         from psycopg.pq import TransactionStatus
 
-        class Recording(rf.drivers.PsycopgDriver):
-            seen: list[tuple[bool, TransactionStatus]] = []
-
-            async def fetch(self, conn, sql, params, describe):
-                out = await super().fetch(conn, sql, params, describe)
-                self.seen.append((conn.autocommit, conn.info.transaction_status))
-                return out
-
-        return Recording, TransactionStatus
-
-    async def test_the_select_runs_in_autocommit_and_leaves_the_connection_idle(
-        self, pg_dsn, recording
-    ):
-        Recording, TransactionStatus = recording
         async with engine_at(pg_url(pg_dsn, "psycopg"), pool_size=1, max_overflow=0) as db:
             await seed(db)
-            db.driver = Recording(db.dialect)
+            seen: list[tuple[bool, object]] = []
+
+            def record(conn, *_args) -> None:
+                raw = conn.connection.driver_connection
+                seen.append((raw.autocommit, raw.info.transaction_status))
+
+            # After: psycopg sends its `BEGIN` as the statement executes.
+            event.listen(db.sa_engine.sync_engine, "after_cursor_execute", record)
             await db.fetch_all(BY_NAME)
-            assert Recording.seen == [(True, TransactionStatus.IDLE)]
-            # Restored before the connection went back: the next borrower gets
-            # psycopg's default, and a scoped read is a real transaction again.
-            async with db.acquire() as conn:
-                assert conn.autocommit is False
-            async with db.begin() as conn:
-                await conn.fetch_all(BY_NAME)
-            assert Recording.seen[-1] == (False, TransactionStatus.INTRANS)
-
-    async def test_an_engine_already_in_autocommit_is_left_there(self, pg_dsn, recording):
-        Recording, TransactionStatus = recording
-        url = pg_url(pg_dsn, "psycopg")
-        async with engine_at(url, isolation_level="AUTOCOMMIT", pool_size=1, max_overflow=0) as db:
-            await seed(db)
-            db.driver = Recording(db.dialect)
-            await db.fetch_all(BY_NAME)
-            assert Recording.seen[-1] == (True, TransactionStatus.IDLE)
-            async with db.acquire() as conn:
-                assert conn.autocommit is True
-
-
-class TestPsycopgAutocommitYieldsToTransactions:
-    async def test_a_checkout_listener_transaction_is_kept(self, pg_dsn):
-        """`SET LOCAL` in a `checkout` listener leaves the connection INTRANS, where
-        psycopg refuses to change `autocommit`; the read must run inside it."""
-        async with engine_at(pg_url(pg_dsn, "psycopg"), pool_size=1, max_overflow=0) as db:
-            await seed(db)
-
-            @event.listens_for(db.sa_engine.sync_engine.pool, "checkout")
-            def _begin(dbapi_conn, record, proxy):
-                cur = dbapi_conn.cursor()
-                cur.execute("SET LOCAL statement_timeout = '5s'")
-                cur.close()
-
-            assert [r.name for r in await db.fetch_all(BY_NAME)] == NAMES
-
-    async def test_an_active_connection_is_closed_not_restored(self):
-        """A cancelled statement can leave psycopg ACTIVE; restoring `autocommit`
-        there raises ProgrammingError over the CancelledError."""
-        from psycopg.pq import TransactionStatus
-
-        class Conn:
-            autocommit = False
-            closed = False
-            info = type("Info", (), {"transaction_status": TransactionStatus.IDLE})()
-
-            async def set_autocommit(self, value):
-                if self.info.transaction_status != TransactionStatus.IDLE:
-                    raise AssertionError("restored while ACTIVE")
-                self.autocommit = value
-
-            async def close(self):
-                self.closed = True
-
-        conn = Conn()
-        with pytest.raises(KeyboardInterrupt):
-            async with rf.drivers.PsycopgDriver(None).autocommit(conn):
-                conn.info.transaction_status = TransactionStatus.ACTIVE
-                raise KeyboardInterrupt
-        assert conn.closed
+            assert seen == [(False, TransactionStatus.INTRANS)]
 
 
 async def _kill(db: rf.Engine, driver_conn) -> None:
@@ -252,14 +122,7 @@ async def _read(db: rf.Engine, path: str) -> list[str]:
 
 class TestADeadConnectionIsRetired:
     """A pool of one, so the second read can only succeed if the first one's
-    connection was invalidated rather than returned.
-
-    On sqlite the pool's own reset also fails on a closed database and
-    SQLAlchemy invalidates for that reason, so the sqlite leg passes with or
-    without rowform's check; the postgres legs are the ones that need it —
-    asyncpg's adapter resets with a local no-op and would hand the dead
-    connection straight back.
-    """
+    connection was not handed back: Core invalidates it."""
 
     @pytest.mark.parametrize("path", ["fetch_all", "fetch_iter", "begin"])
     async def test_the_next_read_gets_a_live_connection(self, url, path):
@@ -267,8 +130,8 @@ class TestADeadConnectionIsRetired:
             url, poolclass=sa.pool.AsyncAdaptedQueuePool, pool_size=1, max_overflow=0
         ) as db:
             await seed(db)
-            async with db.acquire() as victim:
-                pass
+            async with db.sa_engine.connect() as conn:
+                victim = (await conn.get_raw_connection()).driver_connection
             await _kill(db, victim)
             invalidated: list[object] = []
             event.listen(db.sa_engine.sync_engine.pool, "invalidate", lambda *a: invalidated.append(a))

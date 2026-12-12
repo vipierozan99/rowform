@@ -17,10 +17,8 @@ from typing import Any, NamedTuple
 
 class ContenderInit(NamedTuple):
     """The one argument every contender factory takes, regardless of backend
-    — `handle` is a sqlite db path (`str`) for `backend="sqlite"` contenders
-    or precomputed rows (`list[tuple[Any, ...]]`) for `backend="mock"` ones.
-    One shape for every factory, rather than sqlite contenders taking
-    `(path, limit)` and mock ones taking `(rows, limit)`, is what makes
+    — `handle` is a sqlite db path for `backend="sqlite"` contenders and a DSN
+    for `backend="postgres"` ones. One shape for every factory is what makes
     `Callable[[ContenderInit], ...]` a single type the decorator can check
     instead of `Callable[..., Any]`."""
 
@@ -61,7 +59,7 @@ class ContenderSpec:
     name: str
     slug: str  # unique kebab-case id: "{backend}-{shape}-{kebab(name)}"
     description: str
-    backend: str  # "sqlite" | "postgres" | "mock" | "none" (pure-Python tier)
+    backend: str  # "sqlite" | "postgres" | "none" (pure-Python tier)
     shape: str  # "flat" | "join" | "n/a"
     shipped: bool  # False for a floor/baseline that ships nothing (e.g. raw asyncpg)
     factory: ContenderFactory

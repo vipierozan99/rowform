@@ -11,9 +11,10 @@ import warnings
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Base, Book, Tag, engine_at, sqlite_url
+from conftest import Author, Base, Book, Tag, create_all, drop_all, engine_at, sqlite_url
+from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped
 
@@ -42,12 +43,36 @@ class TestLifecycle:
         with pytest.raises(rf.ConfigurationError, match="create_async_engine"):
             rf.Engine(sqlite_url(sqlite_path))  # pyright: ignore[reportArgumentType]
 
+    async def test_wrapping_an_engine_again_keeps_no_old_wrapper(self, engine):
+        """The cursor listeners are the engine's for its lifetime, so they must not
+        hold a wrapper: one per request would never be freed."""
+        import gc
+        import weakref
+
+        before = len(engine.sa_engine.sync_engine.dispatch.before_cursor_execute)
+        dropped = weakref.ref(rf.Engine(engine.sa_engine))
+        gc.collect()
+        assert dropped() is None
+        assert len(engine.sa_engine.sync_engine.dispatch.before_cursor_execute) == before
+
+    async def test_two_wrappers_each_report_their_own_statements(self, engine):
+        other = rf.Engine(engine.sa_engine.execution_options(compiled_cache={}))
+        mine: list[str] = []
+        theirs: list[str] = []
+        engine.observer = lambda sql, *_: mine.append(sql)
+        other.observer = lambda sql, *_: theirs.append(sql)
+        await engine.fetch_all(sa.select(Author.id))
+        await other.fetch_all(sa.select(Author.name))
+        engine.observer = None
+        assert ["name" in sql for sql in mine + theirs] == [False, True]
+        assert len(mine) == len(theirs) == 1
+
     async def test_disposing_the_engine_is_the_callers_business(self, tmp_path):
         """rowform never disposes what it did not open, so a disposed engine
         fails as SQLAlchemy's, not with an invented state error."""
         sa_engine = create_async_engine(sqlite_url(str(tmp_path / "dispose.sqlite3")))
         db = rf.Engine(sa_engine)
-        await db.create_all(Base.metadata)
+        await create_all(db, Base.metadata)
         await sa_engine.dispose()
         # A disposed engine opens a fresh pool rather than refusing, which is
         # SQLAlchemy's documented behaviour and now rowform's too.
@@ -71,25 +96,6 @@ class TestFetchAll:
         )
         assert [a.id for a in rows] == [1, 2]
 
-    async def test_limit_binds_from_positiontup_not_from_the_caller(self, engine):
-        """Core supplies parameters nobody asked for — on sqlite a bare `.limit()`
-        emits `LIMIT ? OFFSET ?` with an OFFSET of 0 — so the positional tuple has
-        to be built from `positiontup` rather than from what was passed.
-
-        The tuple is what `positiontup` describes only for a positional
-        paramstyle; psycopg is named, so `bind()` hands over a dict there and
-        there is no order to get wrong (`CoreQuery._shape`).
-        """
-        query = engine.prepare(sa.select(Author).order_by(Author.id).limit(2))
-        _, params = query.bind()
-        if engine.dialect.positional:
-            assert len(params) == len(query._keys)
-            if "OFFSET" in query.sql.upper():
-                assert params == (2, 0)
-        else:
-            assert set(params.values()) >= {2}
-        assert [a.id for a in await engine.fetch_all(query)] == [1, 2]
-
     async def test_empty_result(self, engine):
         assert await engine.fetch_all(sa.select(Author).where(Author.id == 999)) == []
 
@@ -100,6 +106,14 @@ class TestFetchAll:
         rows = await engine.fetch_all(query)
         assert sorted(a.id for a in rows) == [1, 3]
 
+    async def test_a_prepared_query_carries_its_compile(self, engine):
+        read = engine.prepare(sa.select(Author.name).where(Author.id == 1))
+        assert read.dialect is engine.dialect
+        assert read.sql == str(read.statement.compile(dialect=engine.dialect))
+        assert (read.is_select, read.returns_rows) == (True, True)
+        returning = engine.prepare(sa.insert(Author.__table__).returning(Author.id))
+        assert (returning.is_select, returning.returns_rows) == (False, True)
+
     async def test_bindparam_is_reusable_across_calls(self, engine):
         query = engine.prepare(
             sa.select(Author).where(Author.id > sa.bindparam("floor")).order_by(Author.id)
@@ -108,14 +122,14 @@ class TestFetchAll:
         assert [a.id for a in await engine.fetch_all(query, floor=0)] == [1, 2, 3, 4]
 
     @pytest.mark.own_cache
-    async def test_a_statement_is_compiled_once_per_shape(self, engine):
+    async def test_a_statement_is_planned_once_per_shape(self, engine):
         await engine.fetch_all(sa.select(Author).where(Author.id == 1))
-        before = len(engine._queries)
+        before = engine.cached_statements
         await engine.fetch_all(sa.select(Author).where(Author.id == 2))
-        assert len(engine._queries) == before, "same shape, different literal"
+        assert engine.cached_statements == before, "same shape, different literal"
 
         await engine.fetch_all(sa.select(Author.name))
-        assert len(engine._queries) == before + 1
+        assert engine.cached_statements == before + 1
 
     async def test_a_cached_statement_uses_the_callers_literals(self, engine):
         """The structural cache key ignores literal values, so `where(id == 2)`
@@ -133,14 +147,21 @@ class TestFetchAll:
         rows = await engine.fetch_all(sa.select(Author).where(Author.id > 59).order_by(Author.id))
         assert [(a.id, a.name) for a in rows] == [(60, "p"), (61, "q")]
 
-    async def test_the_hydrator_is_built_once_and_reused(self, engine):
-        query = engine.prepare(sa.select(Author))
-        assert query._hydrate is None
+    async def test_the_hydrator_is_built_once_and_reused(self, engine, monkeypatch):
+        import rowform.engine
+
+        built: list[object] = []
+        original = rowform.engine.compile_hydrator
+
+        def record(*args):
+            built.append(args)
+            return original(*args)
+
+        monkeypatch.setattr(rowform.engine, "compile_hydrator", record)
+        query = engine.prepare(sa.select(Author).where(Author.name != "nobody"))
         await engine.fetch_all(query)
-        first = query._hydrate
-        assert first is not None
         await engine.fetch_all(query)
-        assert query._hydrate is first
+        assert len(built) == 1
 
     async def test_fetch_one(self, engine):
         author = await engine.fetch_one(sa.select(Author).order_by(Author.id))
@@ -153,11 +174,9 @@ class TestFetchAll:
         assert await engine.fetch_one(sa.select(sa.func.count()).select_from(Author)) == 4
         assert await engine.fetch_one(sa.select(Author.name).where(Author.id == 1)) == "ada"
 
-    async def test_a_write_without_returning_has_no_result_metadata(self, engine):
+    async def test_a_write_without_returning_returns_no_rows(self, engine):
         query = engine.prepare(sa.insert(Tag.__table__))
-        assert query.returns_rows is False
-        with pytest.raises(rf.PlanError, match="returns no rows"):
-            _ = query.result_metadata
+        assert query.returns_rows is False and query.entities is None
 
     async def test_a_write_without_returning_is_refused(self, engine):
         with pytest.raises(ValueError, match="produces no rows"):
@@ -310,7 +329,7 @@ class TestStatementMatrix:
     async def test_from_linting_off_is_honoured(self, tmp_path):
         url = sqlite_url(str(tmp_path / "lint.sqlite3"))
         async with engine_at(url, enable_from_linting=False) as db:
-            await db.create_all(Base.metadata)
+            await create_all(db, Base.metadata)
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
                 await db.fetch_all(sa.select(Author.id, Book.id))
@@ -323,6 +342,28 @@ class TestStatementMatrix:
             sa.select(Book, newest).join(newest, Book.author_id == newest.id).order_by(Book.id)
         )
         assert [(b.title, a.name) for b, a in rows] == [("typography", "carol")]
+
+    @pytest.mark.parametrize("first", ["core", "another rf.Engine"])
+    async def test_an_outer_join_compiled_first_for_another_statement(self, engine, first):
+        """Core's cache hands back the compile of whichever equal statement ran first.
+        The unmatched side is still `None`, though the FROM objects that compile saw
+        are not this statement's."""
+
+        def statement():
+            books = rf.alias(Book, of=sa.select(Book).subquery("other"))
+            return (
+                sa.select(Author, books)
+                .outerjoin(books, books.author_id == Author.id)
+                .order_by(Author.id, books.id)
+            )
+
+        if first == "core":
+            async with engine.sa_engine.connect() as conn:
+                await conn.execute(statement())
+        else:
+            await rf.Engine(engine.sa_engine).fetch_all(statement())
+        rows = await engine.fetch_all(statement())
+        assert [(a.name, b is None) for a, b in rows][-1] == ("dan", True)
 
     async def test_group_by_and_having(self, engine):
         rows = await engine.fetch_all(
@@ -363,7 +404,7 @@ class TestDialectOnlyConstructs:
 
     async def test_an_element_compiled_for_this_dialect_only(self, engine):
         statement = sa.select(Author.id, _ShoutedName()).select_from(Author).where(Author.id == 1)
-        for _ in range(2):  # a miss, then a hit that `verify_cache` checks
+        for _ in range(2):  # a miss, then a hit
             assert await engine.fetch_all(statement) == [(1, "ADA")]
             assert (await engine.execute(statement)).all() == [(1, "ADA")]
         assert "String" in repr(engine.prepare(statement))
@@ -385,7 +426,7 @@ class TestWrites:
         assert (await engine.fetch_one(sa.select(Author).where(Author.id == 90))).name == "eve"
 
     async def test_insert_many(self, engine):
-        await engine.execute_many(
+        await engine.execute(
             sa.insert(Tag.__table__),
             [{"id": 200 + i, "book_id": 10, "label": f"l{i}"} for i in range(3)],
         )
@@ -429,29 +470,45 @@ class TestWrites:
             name = await elsewhere.fetch_one(sa.select(Author.name).where(Author.id == 95))
         assert name == "unscoped"
 
+    async def test_a_one_shot_read_is_never_committed(self, engine):
+        """Whichever one-shot runs it, a SELECT's scope ends without a COMMIT: one
+        would be a round trip the read did not need."""
+        commits: list[object] = []
+        event.listen(engine.sa_engine.sync_engine, "commit", commits.append)
+        statement = sa.select(Author).where(Author.id > sa.bindparam("floor"))
+        await engine.fetch_all(statement, floor=0)
+        await engine.fetch_all(engine.prepare(statement), floor=0)
+        await engine.fetch_one(statement, floor=0)
+        _ = [a async for a in engine.fetch_iter(statement, floor=0)]
+        await engine.execute(statement, {"floor": 0})
+        assert await engine.scalar(statement, {"floor": 3}) is not None
+        assert len((await engine.scalars(statement, {"floor": 3})).all()) == 1
+        assert commits == []
+
+        await engine.execute(sa.update(Author.__table__).values(active=True))
+        assert len(commits) == 1
+
     async def test_execute_returns_a_sqlalchemy_result(self, engine):
         result = await engine.execute(sa.select(Author).order_by(Author.id))
         assert [a.name for a in result.scalars().all()] == ["ada", "brian", "carol", "dan"]
 
-    async def test_execute_reports_a_rowcount_for_a_write(self, engine):
+    async def test_execute_reports_cores_rowcount_for_a_write(self, engine):
+        """Core's own: psycopg reports -1 for an INSERT whose key came back by
+        implicit RETURNING."""
         result = await engine.execute(
             sa.insert(Author.__table__).values(id=70, name="p", active=True)
         )
-        assert result.rowcount == 1
+        async with engine.sa_engine.begin() as conn:
+            core = await conn.execute(
+                sa.insert(Author.__table__).values(id=71, name="q", active=True)
+            )
+        assert result.rowcount == core.rowcount
         assert result.returns_rows is False
 
-    async def test_execute_many_with_no_rows_is_a_no_op(self, engine):
-        assert await engine.execute_many(sa.insert(Tag.__table__), []) is None
-
-    async def test_execute_many_refuses_an_expanding_bind(self, engine):
+    async def test_an_executemany_refuses_an_expanding_bind(self, engine):
         """An expanding IN rewrites the SQL per parameter set; executemany sends
-        one string for all of them.
-
-        It used to bind every set and execute the *first* set's SQL. With the
-        widest set last, sqlite and asyncpg failed with a binding count naming
-        neither the statement nor the cause; psycopg's dict paramstyle ignored the
-        surplus keys, so the second set updated the first set's rows and reported
-        success — the sets below are ordered to hit that silent case.
+        one string for all of them, so Core refuses it. With the widest set last a
+        psycopg executemany would otherwise update the first set's rows.
         """
         statement = (
             sa.update(Tag.__table__)
@@ -462,18 +519,23 @@ class TestWrites:
             {"ids": [100], "new_label": "a"},
             {"ids": [100, 101], "new_label": "b"},
         ]
-        with pytest.raises(rf.StatementError, match="expanding bind"):
-            await engine.execute_many(statement, sets)
-        with pytest.raises(rf.StatementError, match="expanding bind"):
+        refused = "'expanding' parameters can't be used with executemany"
+        with pytest.raises(sa.exc.StatementError, match=refused):
             await engine.execute(statement, sets)
         labels = await engine.fetch_all(sa.select(Tag.label).order_by(Tag.id))
         assert labels == ["classic", "classic"]
 
-        # An empty batch is the documented no-op even for an expanding statement:
-        # there is no set to rewrite the SQL from, so the guard must not fire on
-        # either entrance.
-        assert await engine.execute_many(statement, []) is None
-        await engine.execute(statement, [])  # same guard, via execute(); must not raise
+    async def test_an_empty_batch_fails_as_in_core(self, engine):
+        """No parameter sets is one execution with none, as in Core, so a statement
+        whose binds have no default is refused rather than skipped.
+        """
+        statement = sa.update(Tag.__table__).values(label=sa.bindparam("new_label"))
+        missing = "A value is required for bind parameter 'new_label'"
+        async with engine.sa_engine.connect() as conn:
+            with pytest.raises(sa.exc.StatementError, match=missing):
+                await conn.execute(statement, [])
+        with pytest.raises(sa.exc.StatementError, match=missing):
+            await engine.execute(statement, [])
 
 
 _STAMPED_METADATA = sa.MetaData()
@@ -490,10 +552,10 @@ STAMPED = sa.Table(
 
 @pytest.fixture
 async def stamped(engine):
-    await engine.drop_all(_STAMPED_METADATA)
-    await engine.create_all(_STAMPED_METADATA)
+    await drop_all(engine, _STAMPED_METADATA)
+    await create_all(engine, _STAMPED_METADATA)
     yield engine
-    await engine.drop_all(_STAMPED_METADATA)
+    await drop_all(engine, _STAMPED_METADATA)
 
 
 #: A key whose SQL default Core runs ahead of the INSERT, since without RETURNING
@@ -534,10 +596,10 @@ class TestColumnDefaults:
         """Core compiles `insert(table)` with the caller's keys; so does rowform, once
         per key set, so an omitted column is defaulted, or left to the server."""
         await stamped.execute(sa.insert(STAMPED), {"id": 1, "name": "a"})
-        await stamped.execute_many(
+        await stamped.execute(
             sa.insert(STAMPED), [{"id": 2, "name": "b"}, {"id": 3, "name": "c"}]
         )
-        await stamped.execute_many(sa.insert(STAMPED), [{"id": 4, "name": "d", "version": 9}])
+        await stamped.execute(sa.insert(STAMPED), [{"id": 4, "name": "d", "version": 9}])
         rows = (await stamped.execute(sa.select(STAMPED).order_by(STAMPED.c.id))).all()
         assert [(r.version, r.doubled, r.note) for r in rows] == [
             (1, 2, "none"),
@@ -552,16 +614,6 @@ class TestColumnDefaults:
         rows = (await stamped.execute(sa.select(STAMPED.c.doubled).order_by(STAMPED.c.id))).all()
         assert [r.doubled for r in rows] == [2, 10]
 
-    @pytest.mark.own_cache
-    async def test_one_compile_per_key_set(self, stamped):
-        before = stamped.cached_statements
-        for i in range(3):
-            await stamped.execute(sa.insert(STAMPED), {"id": i, "name": "a"})
-        await stamped.execute(sa.insert(STAMPED), {"id": 9, "name": "a", "version": 2})
-        for i in range(3):
-            await stamped.fetch_all(sa.select(STAMPED).where(STAMPED.c.id == i))
-        assert stamped.cached_statements - before == 3
-
     async def test_an_update_by_parameters_gets_its_onupdate(self, stamped):
         await stamped.execute(sa.insert(STAMPED).values(id=1, name="a"))
         stmt = sa.update(STAMPED).where(STAMPED.c.id == sa.bindparam("key")).returning(STAMPED)
@@ -569,18 +621,22 @@ class TestColumnDefaults:
             (row,) = (await conn.execute(stmt, {"key": 1, "name": "b"})).all()
         assert (row.name, row.version) == ("b", 2)
 
-    async def test_a_default_only_the_database_can_run_is_refused(self, engine):
-        """Core runs `SELECT 7` first and binds the answer; rowform does not make a
-        round trip the caller did not write, so it says so instead of sending NULL."""
-        await engine.drop_all(PRE_EXECUTED.metadata)
-        await engine.create_all(PRE_EXECUTED.metadata)
+    async def test_a_default_only_the_database_can_run_is_a_statement_of_its_own(
+        self, engine
+    ):
+        """Core runs `SELECT 7` first and binds the answer. The caller wrote it as a
+        default, not as a statement, so the observer reports it as one."""
+        await drop_all(engine, PRE_EXECUTED.metadata)
+        await create_all(engine, PRE_EXECUTED.metadata)
+        sent: list[str] = []
         try:
-            with pytest.raises(rf.UnsupportedError, match="cannot fill client-side"):
-                await engine.execute(sa.insert(PRE_EXECUTED).values(name="a"))
-            await engine.execute(sa.insert(PRE_EXECUTED).values(id=1, name="a"))
-            assert await engine.fetch_all(sa.select(PRE_EXECUTED.c.id)) == [1]
+            engine.observer = lambda sql, *_: sent.append(sql)
+            await engine.execute(sa.insert(PRE_EXECUTED).values(name="a"))
+            engine.observer = None
+            assert len(sent) == 2 and sent[0].startswith("SELECT 7"), sent
+            assert await engine.fetch_all(sa.select(PRE_EXECUTED.c.id)) == [7]
         finally:
-            await engine.drop_all(PRE_EXECUTED.metadata)
+            await drop_all(engine, PRE_EXECUTED.metadata)
 
     async def test_an_update_gets_its_onupdate(self, stamped):
         await stamped.execute(sa.insert(STAMPED).values(id=1, name="a"))
@@ -596,13 +652,13 @@ class TestColumnDefaults:
 
 class TestSchema:
     async def test_drop_all_then_create_all_round_trips(self, engine):
-        await engine.drop_all(Base.metadata)
-        await engine.create_all(Base.metadata)
+        await drop_all(engine, Base.metadata)
+        await create_all(engine, Base.metadata)
         assert await engine.fetch_all(sa.select(Author)) == []
 
     async def test_drop_all_tolerates_a_missing_schema(self, engine):
-        await engine.drop_all(Base.metadata)
-        await engine.drop_all(Base.metadata)
+        await drop_all(engine, Base.metadata)
+        await drop_all(engine, Base.metadata)
 
     async def test_the_ddl_creates_enum_types_before_their_tables(self, engine):
         """A hand-rolled loop over `sorted_tables` omits `CREATE TYPE`, and the
@@ -622,17 +678,3 @@ class TestSchema:
             wide = next(i for i, s in enumerate(statements) if "CREATE TABLE t_wide" in s)
             assert types < wide
 
-
-class TestAcquire:
-    async def test_yields_a_raw_driver_connection(self, engine):
-        """The *driver's* connection, not SQLAlchemy's wrapper around it.
-
-        `_checkout` resolves `.driver_connection` so statements are awaited
-        directly rather than through the adapter's DBAPI shim — the ~0.17 ms per
-        statement its docstring claims. Asserting only "not None" would let a
-        regression that yielded the `AsyncConnection` through unnoticed.
-        """
-        async with engine.acquire() as conn:
-            assert not isinstance(conn, (AsyncConnection, rf.Engine))
-            # It belongs to the driver's own package, not to SQLAlchemy's.
-            assert type(conn).__module__.split(".")[0] == engine.dialect.driver

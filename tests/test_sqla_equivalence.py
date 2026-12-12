@@ -24,7 +24,7 @@ import uuid
 
 import pytest
 import sqlalchemy as sa
-from conftest import engine_at, pg_url, sqlite_url
+from conftest import create_all, drop_all, engine_at, pg_url, sqlite_url
 from sqlalchemy import orm
 from sqlalchemy.orm import Mapped
 
@@ -162,10 +162,10 @@ def _sync_pg_url(dsn: str) -> str:
 
 
 async def _seed(rf_engine: rf.Engine) -> None:
-    await rf_engine.drop_all(RfBase.metadata)
-    await rf_engine.create_all(RfBase.metadata)
-    await rf_engine.execute_many(sa.insert(RfMaker.__table__), MAKERS)
-    await rf_engine.execute_many(sa.insert(RfWidget.__table__), WIDGETS)
+    await drop_all(rf_engine, RfBase.metadata)
+    await create_all(rf_engine, RfBase.metadata)
+    await rf_engine.execute(sa.insert(RfMaker.__table__), MAKERS)
+    await rf_engine.execute(sa.insert(RfWidget.__table__), WIDGETS)
 
 
 @pytest.fixture(params=["sqlite", "postgres"])
@@ -189,7 +189,7 @@ async def backend(request, tmp_path):
             await _seed(rf_engine)
             yield rf_engine, sa_engine
         finally:
-            await rf_engine.drop_all(RfBase.metadata)
+            await drop_all(rf_engine, RfBase.metadata)
             sa_engine.dispose()
 
 

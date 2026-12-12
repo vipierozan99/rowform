@@ -20,7 +20,7 @@ app = typer.Typer(help="Inspect the contender registry.")
 @app.command("list")
 def list_contenders(
     shape: str | None = typer.Option(None, help="filter by shape, e.g. 'flat' or 'join'"),
-    backend: str | None = typer.Option(None, help="filter by backend, e.g. 'sqlite' or 'mock'"),
+    backend: str | None = typer.Option(None, help="filter by backend, e.g. 'sqlite' or 'postgres'"),
     only: str | None = typer.Option(None, help="substring match on name"),
     as_json: bool = typer.Option(
         False, "--json", help="machine-readable output, one JSON array — for scripts"

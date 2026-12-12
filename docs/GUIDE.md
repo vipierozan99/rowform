@@ -37,24 +37,23 @@ Instances are plain dataclasses; `frozen=True`, `kw_only=True`, `slots=True`
 pass through. Caveat: a slotted dataclass falls off orjson's fast path and
 serializes about 2x slower — leave `slots` off for JSON endpoints.
 
-## One-shot or scope
+## One-shot or transaction
 
-A one-shot runs one statement on a pooled connection with **no transaction**
-(on asyncpg, the first run of a statement on a connection prepares it inside a
-`BEGIN`/`COMMIT`); a scope holds one connection, and `begin()` wraps it in a
-transaction. One-shot when one statement is the whole job; scope when two
-statements must agree.
+A one-shot runs one statement on a pooled connection, in a transaction of its own
+as Core runs one (on sqlite with no `BEGIN` at all). When two statements must
+agree, `db.begin()` holds one connection in one transaction: it is
+`AsyncEngine.begin()`, yielding an `rf.Connection`.
 
 ```python
-users = await db.fetch_all(sa.select(User).limit(100))      # one-shot, no BEGIN
+users = await db.fetch_all(sa.select(User).limit(100))      # one-shot
 
 async with db.begin(isolation_level="REPEATABLE READ") as conn:  # postgres: one snapshot
     users = await conn.fetch_all(sa.select(User))
     posts = await conn.fetch_all(sa.select(Post))             # same snapshot
 ```
 
-Caveat: inside a scope call `conn.*`; `db.*` raises there, and so does a task
-spawned with `asyncio.create_task` inside the block.
+Caveat: `db.*` inside that block runs on another pooled connection, outside the
+transaction.
 
 ## Reading
 
@@ -72,9 +71,8 @@ await db.fetch_one(sa.select(sa.func.count()).select_from(User))  # int | None
 The other way to read is SQLAlchemy's own `Result`, for code being ported:
 
 ```python
-async with db.connect() as conn:
-    users = (await conn.execute(sa.select(User))).scalars().all()   # list[User]
-    rows = (await conn.execute(sa.select(User.name, User.id))).all() # list[Row]
+users = (await db.execute(sa.select(User))).scalars().all()   # list[User]
+rows = (await db.execute(sa.select(User.name, User.id))).all() # list[Row]
 ```
 
 ## Inside an existing AsyncSession
@@ -86,33 +84,30 @@ with it — one query at a time is the migration unit.
 async with Session() as session, session.begin():
     session.add(AuditRow(...))
     await session.flush()                             # rowform will not
-    async with db.connect(bind=session) as conn:
-        hot = await conn.fetch_all(sa.select(User))
+    conn = rf.Connection(db, await session.connection())
+    hot = await conn.fetch_all(sa.select(User))
 ```
 
 Caveat: an unflushed `add()` is not in the database, and rowform never triggers
 autoflush.
 
-A session that routes tables to several engines (`binds=`) works the same way:
-wrap each engine once, and each `rf.Engine` joins the session on its own
-engine's connection.
+A session that routes tables to several engines (`binds=`) has a connection per
+engine: take this engine's with
+`await session.connection(bind_arguments={"clause": User.__table__})`. A
+connection from an engine `db` does not wrap is a `ConfigurationError`.
 
 ## Tracing
 
-`around=` wraps each driver round trip, which is where a span belongs:
+Core sends every statement, so SQLAlchemy's own instrumentation sees rowform's:
 
 ```python
-from opentelemetry import trace
+from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 
-tracer = trace.get_tracer("rowform")
-
-db = rf.Engine(sa_engine, around=lambda sql: tracer.start_as_current_span(
-    "db.query", attributes={"db.statement": sql}
-))
+SQLAlchemyInstrumentor().instrument(engine=sa_engine.sync_engine)
 ```
 
-A streamed read opens one span per chunk, so the consumer's own spans never nest
-inside a database span.
+A `copy_in` runs on the driver connection, out of Core's sight; `db.observer`
+reports it.
 
 ## FastAPI
 
@@ -219,12 +214,13 @@ class ActiveUser(Base):
     id: Mapped[int]
     name: Mapped[str]
 
-await db.create_all(Base.metadata)      # tables, then views
+async with db.sa_engine.begin() as conn:
+    await conn.run_sync(Base.metadata.create_all)   # tables, then views
 rows = await db.fetch_all(sa.select(ActiveUser))    # list[ActiveUser]
 ```
 
 In a migration, emit the same DDL: `op.execute(rf.CreateView(ActiveUser.__table__))`
-and `op.execute(rf.DropView(ActiveUser.__table__))`. Caveat: `drop_all` drops views
+and `op.execute(rf.DropView(ActiveUser.__table__))`. Caveat: `metadata.drop_all()` drops views
 without `CASCADE`, so a database object rowform does not know about that depends on
 one makes the drop fail rather than vanish.
 
@@ -235,7 +231,7 @@ The model stands in for its table; `execute()` returns SQLAlchemy's `Result`.
 ```python
 await db.execute(sa.insert(User).values(name="ada"))
 await db.execute(sa.update(User).where(User.id == 1).values(hits=User.hits + 1))
-await db.execute_many(sa.insert(User), [{"name": "a"}, {"name": "b"}])
+await db.execute(sa.insert(User), [{"name": "a"}, {"name": "b"}])   # executemany
 created = await db.fetch_all(sa.insert(User).values(name="ada").returning(User))
 
 await db.copy_in(User.__table__, rows)              # postgres COPY; rows: list[dict]
@@ -275,7 +271,7 @@ class User(Timestamped):
 ### Migrating under live traffic
 
 In a rolling deploy the old code keeps serving while the migration runs, with
-statements it prepared and hydrators it built against the old schema. A model
+statements it prepared against the old schema. A model
 selects each of its columns by name, so what matters is what happens to those:
 
 | migration | old code, connected directly | old code behind pgbouncer 1.21+ with prepared statements |
@@ -285,14 +281,13 @@ selects each of its columns by name, so what matters is what happens to those:
 | add an enum value | safe until it reads a row holding the new value, then `LookupError`, as Core | same |
 | rename a column it selects | every read raises `UndefinedColumn` | same |
 | drop a column it selects | every read raises `UndefinedColumn` | same |
-| change a column's type | a statement prepared before, in a scope or a session, can raise once per connection, then reads the new type; a one-shot read runs again and does not raise | fails until the pooler drops its servers; see below |
+| change a column's type | on asyncpg a statement prepared before raises once, then reads the new type; psycopg prepares again and does not raise | fails until the pooler drops its servers; see below |
 | drop and recreate an enum | as a type change | as a type change |
 | drop and recreate a view, in one transaction | reads the new view; as a type change if a column's type changed | same |
 
-All of this is Core's behaviour too, with one difference: after `numeric` becomes
-`double precision` (or back) a warm Core engine keeps decoding with the old type's
-processor, while rowform rebuilds its hydrator from the type codes the server
-now reports and returns what a fresh engine would.
+All of this is Core's behaviour, since Core runs rowform's statements. That
+includes `numeric` becoming `double precision` (or back): a warm engine keeps
+decoding with the old type's processor, where a fresh one would not.
 
 So a rename or a drop is expand/contract: add the new column and write both, deploy
 code that reads the new one, then drop the old in a later migration. Remove a field
@@ -342,10 +337,8 @@ transaction pooling, as SQLAlchemy warns; let pgbouncer's `server_lifetime` reti
 them. The libpq 17 requirement is psycopg's own, documented for prepared statements
 through pgbouncer. Tested on pgbouncer 1.20 and 1.22.
 
-On asyncpg a one-shot read that has to prepare its statement does so inside a
-`BEGIN`/`COMMIT`, as Core always does; one whose statement is already prepared on
-its connection runs without. With no cache (`NullPool`, or a cache size of 0) every
-read prepares, and costs what Core's does. See also
+A one-shot read on postgres runs in a transaction, as Core's does, so SQLAlchemy's
+asyncpg adapter prepares and executes on one server connection. See also
 [Migrating under live traffic](#migrating-under-live-traffic).
 
 ## Testing with sqlite
@@ -358,8 +351,9 @@ async def db(tmp_path):
     sa_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 't.sqlite3'}")
     db = rf.Engine(sa_engine)
     try:
-        await db.drop_all(Base.metadata)
-        await db.create_all(Base.metadata)
+        async with sa_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
         yield db
     finally:
         await sa_engine.dispose()

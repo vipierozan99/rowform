@@ -38,11 +38,6 @@ ITERATIONS = 2
 #: the contender's own.
 WARMUP = 3
 
-#: The one contender registered without a transaction, because pricing that is
-#: the point of the row. Anything else sending none is a broken floor.
-NO_TRANSACTION = {"rowform (one-shot)"}
-
-
 class _ExecuteSpy:
     """Records every statement asyncpg sends through `Connection.execute`.
 
@@ -85,7 +80,7 @@ async def _run(spec: Any, dsn: str, spy: _ExecuteSpy) -> dict[str, int]:
             spy.recording = False
     finally:
         await teardown()
-    return {kw: spy.count(kw) for kw in ("BEGIN", "COMMIT")}
+    return {kw: spy.count(kw) for kw in ("BEGIN", "COMMIT", "ROLLBACK")}
 
 
 @pytest.fixture
@@ -120,7 +115,7 @@ async def test_every_contender_in_a_cell_opens_one_transaction_per_read(
     assert counts, f"no postgres contenders registered for {seeded_shape!r}"
 
     expected = {
-        name: (0 if name in NO_TRANSACTION else ITERATIONS) for name in counts
+        name: ITERATIONS for name in counts
     }
     actual = {name: c["BEGIN"] for name, c in counts.items()}
     assert actual == expected, (
@@ -128,5 +123,8 @@ async def test_every_contender_in_a_cell_opens_one_transaction_per_read(
         "fewer is not a floor"
     )
 
-    unbalanced = {n: c for n, c in counts.items() if c["BEGIN"] != c["COMMIT"]}
-    assert not unbalanced, f"opened transactions without committing them: {unbalanced}"
+    # A one-shot read ends as Core ends one, with the pool's ROLLBACK on return.
+    unbalanced = {
+        n: c for n, c in counts.items() if c["BEGIN"] != c["COMMIT"] + c["ROLLBACK"]
+    }
+    assert not unbalanced, f"opened transactions without ending them: {unbalanced}"

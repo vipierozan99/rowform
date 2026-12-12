@@ -138,17 +138,34 @@ def bound_rows(table: Any, rows: list[tuple[Any, ...]], dialect: Any) -> list[tu
     SQLAlchemy's bind processors, so this asks for them instead of restating
     them — and gets the right answer per dialect for free.
     """
-    import rowform
-
-    query = rowform.CoreQuery(sa.insert(table), dialect)
+    compiled = sa.insert(table).compile(dialect=dialect)
     fields = [column.name for column in table.columns]
-    return [query.bind(dict(zip(fields, row)))[1] for row in rows]
+    return [_bind_compiled(compiled, dict(zip(fields, row)))[1] for row in rows]
 
 
 def insert_sql(table: Any, dialect: Any) -> str:
-    import rowform
+    return sa.insert(table).compile(dialect=dialect).string
 
-    return rowform.CoreQuery(sa.insert(table), dialect).sql
+
+def bind(statement: Any, dialect: Any, params: dict[str, Any] | None = None) -> tuple[str, Any]:
+    """`(sql, parameters)` in the driver's own shape, through SQLAlchemy's bind
+    processors (`compiled._bind_processors`, private), for code that runs on the
+    driver directly.
+    """
+    return _bind_compiled(statement.compile(dialect=dialect), params)
+
+
+def _bind_compiled(compiled: Any, params: dict[str, Any] | None = None) -> tuple[str, Any]:
+    values = compiled.construct_params(params, escape_names=False)
+    processors = compiled._bind_processors
+
+    def process(key: str, value: Any) -> Any:
+        return processors[key](value) if key in processors else value
+
+    if compiled.dialect.positional:
+        return compiled.string, tuple(process(key, values[key]) for key in compiled.positiontup)
+    escaped = compiled.escaped_bind_names or {}
+    return compiled.string, {escaped.get(k, k): process(k, v) for k, v in values.items()}
 
 
 def _module_for(shape: str):

@@ -15,8 +15,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Base, engine_at, sqlite_url
-from sqlalchemy.dialects.sqlite import aiosqlite
+from conftest import Author
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import Mapped
 
@@ -32,7 +31,6 @@ def test_every_error_is_catchable_as_one_base():
         rowform.UnsupportedError,
         rowform.StatementError,
         rowform.PlanError,
-        rowform.EngineStateError,
     ):
         assert issubclass(cls, rowform.RowformError)
 
@@ -46,7 +44,6 @@ def test_every_error_is_catchable_as_one_base():
         (rowform.UnsupportedError, NotImplementedError),
         (rowform.StatementError, ValueError),
         (rowform.PlanError, ValueError),
-        (rowform.EngineStateError, RuntimeError),
     ],
 )
 def test_each_error_keeps_the_builtin_it_replaced(cls, legacy):
@@ -119,20 +116,17 @@ class TestConfigurationError:
         with pytest.raises(rowform.ConfigurationError, match="no rowform driver"):
             rowform.Engine(engine)
 
-    def test_an_impossible_cache_size(self, sqlite_path):
-        with pytest.raises(rowform.ConfigurationError, match="cache_size"):
-            rowform.Engine(create_async_engine(sqlite_url(sqlite_path)), cache_size=0)
-
-    async def test_a_core_query_from_another_driver_is_refused(self, sqlite_engine):
-        """A CoreQuery compiled for another driver carries the wrong paramstyle,
-        so running it would surface as a cryptic driver error. The engine refuses
-        it up front — the CoreQuery-track equivalent of the parity check the bind=
-        path does in `_resolve` (F6)."""
+    async def test_a_core_query_from_another_driver_runs_as_its_statement(
+        self, sqlite_engine
+    ):
+        """It runs as the statement it was compiled from, which Core compiles for
+        this engine; another driver's paramstyle never reaches this one."""
         from sqlalchemy.dialects.postgresql import asyncpg as pg_asyncpg
 
         foreign = rowform.CoreQuery(sa.select(Author), pg_asyncpg.dialect())
-        with pytest.raises(rowform.ConfigurationError, match="paramstyle"):
-            await sqlite_engine.fetch_all(foreign)
+        assert await sqlite_engine.fetch_all(foreign) == await sqlite_engine.fetch_all(
+            sa.select(Author)
+        )
 
 
 # --------------------------------------------------------------------------
@@ -160,7 +154,6 @@ class TestStatementError:
         result = await engine.execute(
             sa.insert(Author.__table__).values(id=9002, name="z", active=True)
         )
-        assert result.rowcount == 1
         with pytest.raises(sa.exc.ResourceClosedError):
             result.all()
 
@@ -179,57 +172,13 @@ class TestPlanError:
         """The mis-assignment guard: two planned columns, one described, so
         hydrating would write the wrong field."""
         statement = sa.select(Author.id, Author.name)
-        dialect = aiosqlite.dialect()
         with pytest.raises(rowform.PlanError, match="refusing to hydrate"):
-            rowform.compile_hydrator(rowform.plan(statement), dialect, [None])
+            rowform.compile_hydrator(rowform.plan(statement), 1)
 
 
 # --------------------------------------------------------------------------
 # Engine state
 # --------------------------------------------------------------------------
-
-
-class TestEngineStateError:
-    async def test_engine_read_inside_a_transaction(self, engine):
-        async with engine.begin():
-            with pytest.raises(rowform.EngineStateError, match="different pooled connection"):
-                await engine.fetch_all(sa.select(Author))
-
-    @pytest.mark.parametrize("method", ["fetch_all", "fetch_one", "scalar", "scalars"])
-    async def test_it_names_the_method_that_was_called(self, engine, method):
-        """The message ends "Use conn.X() instead", so X has to be the method the
-        caller reached for. `fetch_one` routed through `fetch_all` and inherited
-        its name, telling the caller to fix a call they had not made; `scalar` and
-        `scalars` must likewise name themselves rather than `execute` (F11)."""
-        async with engine.begin():
-            with pytest.raises(rowform.EngineStateError, match=f"conn\\.{method}"):
-                await getattr(engine, method)(sa.select(Author))
-
-    async def test_it_looks_past_an_inner_scope_on_another_engine(
-        self, sqlite_engine, tmp_path
-    ):
-        """The guard reads a ContextVar, and only the innermost scope is in it.
-
-        Two engines nest — a service reading from a second database inside its
-        own transaction — and the outer engine's read is still the mistake the
-        guard exists for: a second connection from *its* pool, missing its own
-        uncommitted writes. Seeing only the innermost scope let it through.
-        """
-        async with engine_at(sqlite_url(str(tmp_path / "other.sqlite3"))) as other:
-            await other.create_all(Base.metadata)
-            async with sqlite_engine.begin(), other.begin():
-                with pytest.raises(
-                    rowform.EngineStateError, match="different pooled connection"
-                ):
-                    await sqlite_engine.fetch_all(sa.select(Author))
-
-    async def test_an_unrelated_engine_is_still_allowed(self, sqlite_engine, tmp_path):
-        """The walk must not become "any scope anywhere". An engine with no scope
-        of its own on the stack has nothing to miss."""
-        async with engine_at(sqlite_url(str(tmp_path / "other.sqlite3"))) as other:
-            await other.create_all(Base.metadata)
-            async with sqlite_engine.begin():
-                assert await other.fetch_all(sa.select(Author)) == []
 
 
 # --------------------------------------------------------------------------

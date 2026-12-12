@@ -71,10 +71,10 @@ class TestUniqueViolation:
         assert ours.value.statement == theirs.value.statement
         assert ours.value.code == theirs.value.code
 
-    async def test_execute_many_marks_the_failure_as_multi(self, engine):
+    async def test_an_executemany_marks_the_failure_as_multi(self, engine):
         with pytest.raises(sa.exc.IntegrityError) as caught:
             async with engine.begin() as conn:
-                await conn.execute_many(
+                await conn.execute(
                     sa.insert(Author.__table__), [{"id": 1, "name": "x", "active": True}]
                 )
         assert caught.value.params is not None
@@ -82,7 +82,7 @@ class TestUniqueViolation:
     async def test_a_driver_sql_error_is_wrapped_too(self, engine):
         with pytest.raises(sa.exc.DBAPIError):
             async with engine.begin() as conn:
-                await conn.exec_driver_sql("SELECT no_such_column FROM t_authors")
+                await conn.sa_connection.exec_driver_sql("SELECT no_such_column FROM t_authors")
 
 
 class TestMalformedStatement:

@@ -15,23 +15,22 @@ from typing import Any
 from sqlalchemy.engine.result import (
     ChunkedIteratorResult,
     IteratorResult,
-    SimpleResultMetaData,
 )
 from sqlalchemy.util import await_only
 
+from .errors import PlanError
 from .planner import Plan
 
 
-def keys_for(plan: Plan, compiled: Any, driver_names: list[str] | None = None) -> list[str]:
+def keys_for(plan: Plan, names: list[str]) -> list[str]:
     """Column labels for one statement's rows: a model by its class name, as the ORM
-    does; a scalar by the name Core gives it, the compiler's result column (`id_1`
-    for a repeated `id`, `anon_1` for an unnamed expression). `_result_columns` is
-    SQLAlchemy-private. A bare `text()` has no compiled name; Core takes the driver's
-    (`driver_names`), and its text stands in until a run has reported them.
+    does; a scalar by Core's own key for it (`names`, its `Result.keys()`).
     """
-    names = [column.keyname for column in compiled._result_columns]
     if len(names) != len(plan.columns):
-        names = [None] * len(plan.columns)
+        raise PlanError(
+            f"the statement plans {len(plan.columns)} columns but Core returned "
+            f"{len(names)}; refusing to hydrate rather than mis-assign fields"
+        )
     keys: list[str] = []
     offset = 0
     for entity in plan.entities:
@@ -39,7 +38,7 @@ def keys_for(plan: Plan, compiled: Any, driver_names: list[str] | None = None) -
             keys.append(entity[1].__name__)
             offset += len(entity[2])
             continue
-        name = names[offset] or (driver_names[offset] if driver_names else str(entity[1]))
+        name = names[offset]
         # The compiler deduplicates against a model's columns too, which the row
         # does not show: `select(Author, Book.id)` keeps `id`, as the ORM does.
         own = getattr(entity[1], "key", None)
@@ -48,19 +47,6 @@ def keys_for(plan: Plan, compiled: Any, driver_names: list[str] | None = None) -
         keys.append(name)
         offset += 1
     return keys
-
-
-def rowcount_of(report: Any) -> int:
-    """The driver's report of a write as an int; asyncpg's status tag is parsed as
-    SQLAlchemy's own dialect parses it, and `-1` means "not known".
-    """
-    if isinstance(report, int):
-        return report
-    if isinstance(report, str):
-        tail = report.rsplit(" ", 1)[-1]
-        if tail.isdigit():
-            return int(tail)
-    return -1
 
 
 class _Result(IteratorResult):
@@ -86,20 +72,6 @@ class _Result(IteratorResult):
         return True
 
 
-class _NoRows(_Result):
-    """A statement with no result set: closed on construction so row accessors raise
-    `ResourceClosedError`, as SQLAlchemy does, rather than returning `[]`.
-    """
-
-    def __init__(self, rowcount: int = -1):
-        super().__init__(SimpleResultMetaData([]), iter(()), rowcount)
-        self.close()
-
-    @property
-    def returns_rows(self) -> bool:
-        return False
-
-
 def _scalar_source(plan: Plan) -> bool:
     """Whether each hydrated item can always stand in for its row. `IteratorResult`
     reads a bare `None` from a scalar source as "no more rows", so a lone slot that
@@ -117,29 +89,42 @@ def _as_rows(plan: Plan, hydrated: list[Any]) -> list[Any]:
     return [(item,) for item in hydrated]
 
 
-def result_for(plan: Plan, metadata: Any, hydrated: list[Any]) -> _Result:
+def result_for(plan: Plan, metadata: Any, hydrated: list[Any], rowcount: int) -> _Result:
     # A lone slot that could be `None` but is not in this batch keeps the scalar
     # source, so `.scalars()` builds no `Row`; `None in` is a C-level scan.
     scalars = not plan.wrap and (_scalar_source(plan) or None not in hydrated)
     return _Result(
         metadata,
         iter(hydrated if plan.wrap or scalars else [(item,) for item in hydrated]),
-        len(hydrated),
+        rowcount,
         _source_supports_scalars=scalars,
     )
 
 
-def no_rows(report: Any) -> _NoRows:
-    return _NoRows(rowcount_of(report))
+class _OnClose:
+    """Stands in for the `raw` result `IteratorResult` soft-closes when it is
+    exhausted or closed, so the stream's source closes with it, once."""
+
+    __slots__ = ("_close",)
+
+    def __init__(self, close: Callable[[], None]):
+        self._close: Callable[[], None] | None = close
+
+    def _soft_close(self, hard: bool = False, **kw: Any) -> None:
+        close, self._close = self._close, None
+        if close is not None:
+            close()
 
 
 def chunked_result(
     plan: Plan,
     metadata: Any,
     make_chunks: Callable[[int | None], AsyncIterator[list[Any]]],
+    on_close: Callable[[], None],
 ) -> ChunkedIteratorResult:
     """A streaming `Result` fed by an async generator. `AsyncResult` runs the sync
-    `Result` inside `greenlet_spawn`, which is what makes `await_only` legal here.
+    `Result` inside `greenlet_spawn`, which is what makes `await_only` legal here,
+    in `make_chunks` and in `on_close` alike.
     """
 
     def sync_chunks(size: int | None) -> Iterator[list[Any]]:
@@ -151,5 +136,8 @@ def chunked_result(
                 return
 
     return ChunkedIteratorResult(
-        metadata, sync_chunks, source_supports_scalars=_scalar_source(plan)
+        metadata,
+        sync_chunks,
+        source_supports_scalars=_scalar_source(plan),
+        raw=_OnClose(on_close),  # pyright: ignore[reportArgumentType]
     )

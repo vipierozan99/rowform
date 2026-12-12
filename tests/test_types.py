@@ -152,7 +152,7 @@ async def test_writes_round_trip_through_bind_processors(engine):
     """Values are encoded on the way in by the same processors that decode them
     on the way out — sqlite cannot bind a Decimal, UUID or dict at all."""
     second = dict(WIDE_ROW, id=2, when=dt.datetime(1999, 12, 31, 23, 59, 58, 7))
-    await engine.execute_many(sa.insert(Wide.__table__), [second])
+    await engine.execute(sa.insert(Wide.__table__), [second])
 
     row = (await engine.fetch_all(sa.select(Wide).where(Wide.id == 2)))[0]
     assert row.when == second["when"]

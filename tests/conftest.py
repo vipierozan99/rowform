@@ -11,7 +11,7 @@ Two tiers, deliberately:
   has not tested the interesting half. PostgreSQL skips with a clear reason when
   unreachable; `--pg-required` turns that skip into a failure.
 
-The schema is created by `engine.create_all(Base.metadata)` rather than by
+The schema is created by `Base.metadata.create_all` through Core rather than by
 hand-written `CREATE TABLE` strings. That is the first dividend of letting
 SQLAlchemy own the schema, and it is also a test: if the declaration layer built
 the wrong table, every fixture below fails.
@@ -32,13 +32,12 @@ import re
 import socket
 import sys
 import uuid
-from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.orm import Mapped
 from sqlalchemy.pool import NullPool
 
@@ -62,43 +61,10 @@ def examples(count: int) -> int:
     return count * HYPOTHESIS_SCALE
 
 
-#: One statement cache per driver for the whole run; see `shared_verified_cache`.
-_QUERIES: dict[tuple[str, str], OrderedDict] = {}
-
-
 def pytest_configure(config):
     config.addinivalue_line(
-        "markers", "own_cache: this test asserts on the statement cache, so it gets its own"
+        "markers", "own_cache: asserts a statement cache hit, which mutmut's rerun cannot keep"
     )
-
-
-def pytest_sessionstart(session):
-    # mutmut runs the suite in-process, then forks each mutant's run from it: a
-    # statement cached by the earlier run would skip the code the mutant changed.
-    _QUERIES.clear()
-
-
-@pytest.fixture(autouse=True)
-def shared_verified_cache(request, monkeypatch):
-    """Every engine a test builds verifies its cache hits (`verify_cache=True`) and
-    shares one statement cache per driver with every other test.
-
-    Verification only checks a statement shape the second time it runs, and a test
-    rarely runs one twice. Shared, the whole suite is one long session: a shape any
-    test compiled is checked against every later statement that hits it, so a cache
-    key that leaves something out fails here before it does in a service.
-    """
-    if request.node.get_closest_marker("own_cache"):
-        return
-    init = rf.Engine.__init__
-
-    def shared(self, engine, **kwargs):
-        init(self, engine, **kwargs)
-        self._verify = True
-        key = (self.dialect.name, self.dialect.driver)
-        self._queries = _QUERIES.setdefault(key, self._queries)
-
-    monkeypatch.setattr(rf.Engine, "__init__", shared)
 
 
 def pytest_addoption(parser):
@@ -216,12 +182,30 @@ async def seed(engine):
     each other's DDL (one of them drops everything on purpose), and it exercises
     the `create_all` path on every single test rather than once.
     """
-    await engine.drop_all(Base.metadata)
-    await engine.create_all(Base.metadata)
-    await engine.execute_many(sa.insert(Author.__table__), AUTHORS)
-    await engine.execute_many(sa.insert(Book.__table__), BOOKS)
-    await engine.execute_many(sa.insert(Tag.__table__), TAGS)
-    await engine.execute_many(sa.insert(Wide.__table__), [WIDE_ROW])
+    await drop_all(engine, Base.metadata)
+    await create_all(engine, Base.metadata)
+    await engine.execute(sa.insert(Author.__table__), AUTHORS)
+    await engine.execute(sa.insert(Book.__table__), BOOKS)
+    await engine.execute(sa.insert(Tag.__table__), TAGS)
+    await engine.execute(sa.insert(Wide.__table__), [WIDE_ROW])
+
+
+async def create_all(db: rf.Engine, metadata: sa.MetaData) -> None:
+    async with db.sa_engine.begin() as conn:
+        await conn.run_sync(metadata.create_all, checkfirst=False)
+
+
+async def drop_all(db: rf.Engine, metadata: sa.MetaData) -> None:
+    async with db.sa_engine.begin() as conn:
+        await conn.run_sync(metadata.drop_all)
+
+
+@asynccontextmanager
+async def bound(db: rf.Engine, target):
+    """rowform on a connection somebody else opened: an `AsyncConnection`, or the
+    one an `AsyncSession` is using."""
+    conn = target if isinstance(target, AsyncConnection) else await target.connection()
+    yield rf.Connection(db, conn)
 
 
 # --------------------------------------------------------------------------
@@ -284,9 +268,9 @@ async def engine_at(url: str, **kwargs):
     rowform does not own the `AsyncEngine`, so whatever made one is what disposes
     it — the ownership rule, written as a context manager. `kwargs` split: pool
     and connection options go to `create_async_engine`, rowform's own
-    (`observer`, `cache_size`) to `rf.Engine`.
+    (`observer`) to `rf.Engine`.
     """
-    ours = {k: kwargs.pop(k) for k in ("observer", "around", "cache_size", "verify_cache") if k in kwargs}
+    ours = {k: kwargs.pop(k) for k in ("observer",) if k in kwargs}
     sa_engine = create_async_engine(url, **kwargs)
     try:
         yield rf.Engine(sa_engine, **ours)

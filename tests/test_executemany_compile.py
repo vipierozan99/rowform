@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import engine_at, pg_url, sqlite_url
+from conftest import create_all, drop_all, engine_at, pg_url, sqlite_url
 
 SERIAL = sa.Table(
     "t_many_serial",
@@ -41,11 +41,11 @@ def url(request) -> str:
 async def db(url):
     async with engine_at(url) as db:
         for table in (SERIAL, COMPUTED):
-            await db.drop_all(table.metadata)
-            await db.create_all(table.metadata)
+            await drop_all(db, table.metadata)
+            await create_all(db, table.metadata)
         yield db
         for table in (SERIAL, COMPUTED):
-            await db.drop_all(table.metadata)
+            await drop_all(db, table.metadata)
 
 
 async def _core_sql(db, statement, parameters) -> str:
@@ -103,8 +103,8 @@ class TestAListOfOneSet:
 
 class TestASingleExecute:
     async def test_does_not_leave_the_generated_key_unread(self, db):
-        """Compiled for one set, the INSERT returns its key. rowform has no
-        `inserted_primary_key` to put it in, but must still read past it."""
+        """Compiled for one set, the INSERT returns its key, into Core's
+        `inserted_primary_key`."""
         result = await db.execute(sa.insert(COMPUTED), ONE)
-        assert result.rowcount == 1
+        assert result.inserted_primary_key == (1,)
         assert await db.fetch_all(sa.select(COMPUTED.c.id)) == [1]

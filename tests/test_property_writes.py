@@ -28,7 +28,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import engine_at, examples, pg_url, sqlite_url
+from conftest import create_all, drop_all, engine_at, examples, pg_url, sqlite_url
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.dialects import postgresql, sqlite
@@ -296,9 +296,9 @@ async def _both(url: str, execution: dict[str, Any]) -> tuple[dict[str, Any], di
 
 async def _table(url: str, create: bool) -> None:
     async with engine_at(url) as db:
-        await db.drop_all(T.metadata)
+        await drop_all(db, T.metadata)
         if create:
-            await db.create_all(T.metadata)
+            await create_all(db, T.metadata)
 
 
 @pytest.fixture(params=["sqlite", "asyncpg", "psycopg"])

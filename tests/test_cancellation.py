@@ -12,10 +12,10 @@ clean connection. **sqlite stalled the pool every time.** aiosqlite runs each
 statement in a worker thread, and cancelling the awaiting task does not stop that
 thread, so the connection went back to the pool with the abandoned statement
 still running — the next borrower queued behind work nobody wanted, which looks
-exactly like a leak. The sqlite driver now interrupts a read where the cancellation
-lands, before any rollback — rowform's or SQLAlchemy's — queues behind it; a write
-inside a transaction is left to `begin()`, because interrupting it rolls the whole
-transaction back, and inside a savepoint it waits, as under Core.
+exactly like a leak. The sqlite driver now interrupts the statement where the
+cancellation lands, from Core's `handle_error` and before Core's rollback or
+invalidation queues behind it, and closes its cursor, so the file lock goes with
+the connection.
 
 That measurement predates the move onto SQLAlchemy's pool, so these tests are
 what carry the claim now rather than the note above: the pool being SQLAlchemy's
@@ -35,6 +35,10 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Tag, seed, sqlite_db
+from sqlalchemy import event
+from sqlalchemy.util import await_only
+
+import rowform as rf
 
 # A statement that is still running a quarter of a second in. sqlite has no
 # sleep, so a recursive CTE counts instead; `.columns()` makes it something the
@@ -141,11 +145,11 @@ class TestThePoolSurvives:
         await assert_usable(engine, names)
 
     async def test_a_cancellation_inside_sqlalchemys_own_transaction(self, engine, names):
-        async def bound():
-            async with engine.sa_engine.begin() as their, engine.connect(bind=their) as conn:
-                await conn.fetch_one(slow_for(engine))
+        async def on_theirs():
+            async with engine.sa_engine.begin() as their:
+                await rf.Connection(engine, their).fetch_one(slow_for(engine))
 
-        await cancel_after(bound)
+        await cancel_after(on_theirs)
         await assert_usable(engine, names)
 
     async def test_repeated_cancellations_do_not_drain_a_small_pool(self, sqlite_path):
@@ -205,16 +209,41 @@ class TestEverySqliteCallIsInterrupted:
 
         await self._cancelled(sqlite_engine, _savepoint, run)
 
-    async def test_a_driver_sql_read_in_a_savepoint(self, sqlite_engine):
-        read = f"SELECT {SLOW_COUNT}"
-        await self._cancelled(sqlite_engine, _savepoint, lambda conn: conn.exec_driver_sql(read))
-
     async def test_a_write_in_a_transaction(self, sqlite_engine):
         insert = sa.text(f"INSERT INTO t_tags (id, book_id, label) SELECT :id, 10, {SLOW_COUNT}")
         await self._cancelled(
-            sqlite_engine, lambda e: e.begin(), lambda conn: conn.execute(insert, {"id": 900})
+            sqlite_engine, lambda db: db.begin(), lambda conn: conn.execute(insert, {"id": 900})
         )
         assert await sqlite_engine.fetch_all(sa.select(Tag.id).where(Tag.id == 900)) == []
+
+
+class TestTheLockGoesWithTheConnection:
+    async def test_a_cancelled_stream_leaves_the_file_writable(self, sqlite_path):
+        """sqlite keeps an open cursor's lock past its connection's close, until the
+        statement is finalized; Core's invalidation closes only the connection, so
+        the lock would last as long as anything referenced the cursor."""
+        async with sqlite_db(sqlite_path) as db:
+            await seed(db)
+
+            async def cancel_here() -> None:
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+
+            def after(*_args: Any) -> None:
+                event.remove(db.sa_engine.sync_engine, "after_cursor_execute", after)
+                await_only(cancel_here())
+
+            event.listen(db.sa_engine.sync_engine, "after_cursor_execute", after)
+
+            async def stream() -> None:
+                async for _ in db.fetch_iter(sa.select(Author), chunk=1):
+                    pass
+
+            task = asyncio.create_task(stream())  # held: its traceback holds the cursor
+            await asyncio.wait([task])
+            assert task.cancelled()
+            async with sqlite_db(sqlite_path, connect_args={"timeout": 0.1}) as other:
+                await other.execute(sa.delete(Tag))
 
 
 @asynccontextmanager

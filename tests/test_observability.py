@@ -2,7 +2,7 @@
 and `logging.getLogger("rowform")` at DEBUG.
 
 Both exist because a service needs to answer "which query was slow" without
-reaching into a `CoreQuery`, and because there was previously no way to answer it
+reaching into SQLAlchemy, and because there was previously no way to answer it
 at all — the library imported `logging` nowhere.
 
 The hook is on the caller's path, so the cost of *not* using it is part of the
@@ -12,14 +12,14 @@ nothing per row.
 
 from __future__ import annotations
 
-import contextvars
 import logging
 import warnings
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing
 
 import pytest
 import sqlalchemy as sa
 from conftest import Author, seed, sqlite_db
+from sqlalchemy import event
 from sqlalchemy.engine.interfaces import CacheStats
 
 import rowform as rf
@@ -38,6 +38,29 @@ class TestObserver:
         assert 0 <= seconds < 10
         assert count == len(rows)
 
+    async def test_a_read_through_execute_reports_its_row_count(self, engine):
+        seen: list[tuple[str, float, int | None]] = []
+        engine.observer = lambda *call: seen.append(call)
+
+        async with engine.connect() as conn:
+            rows = (await conn.execute(sa.select(Author))).all()
+
+        assert [count for _sql, _seconds, count, _cache in seen] == [len(rows)]
+
+    async def test_a_drained_stream_reports_its_total_once(self, engine):
+        seen: list[tuple[str, float, int | None]] = []
+        engine.observer = lambda *call: seen.append(call)
+
+        async with engine.connect() as conn:
+            result = await conn.stream(sa.select(Author).order_by(Author.id), chunk=3)
+            names = [a.name async for a in result.scalars()]
+
+        assert len(seen) == 1
+        sql, seconds, count, _cache = seen[0]
+        assert "t_authors" in sql
+        assert 0 <= seconds < 10
+        assert count == len(names) == 4
+
     async def test_a_write_reports_none_for_the_row_count(self, engine):
         """`execute()` already returns the driver's own report, which is a rowcount
         on some drivers and a status tag on others; the observer does not
@@ -52,11 +75,11 @@ class TestObserver:
         assert len(seen) == 1
         assert seen[0][2] is None
 
-    async def test_execute_many_is_reported_once(self, engine):
+    async def test_an_executemany_is_reported_once(self, engine):
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        await engine.execute_many(
+        await engine.execute(
             sa.insert(Author.__table__),
             [
                 {"id": 7101, "name": "alan", "active": True},
@@ -81,20 +104,21 @@ class TestObserver:
 
         assert len(seen) == 2
 
-    async def test_each_kind_of_statement_in_a_scope_reports_its_sql_and_time(self, engine):
+    async def test_each_of_rowforms_statements_in_a_scope_reports_its_sql_and_time(self, engine):
+        """The caller's own Core statement on the same connection is not rowform's
+        to report: Core's events, or its echo, already see it."""
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
         async with engine.begin() as conn:
             await conn.execute(sa.update(Author.__table__).values(active=True))
-            await conn.execute_many(
+            await conn.execute(
                 sa.update(Author.__table__).where(Author.id == sa.bindparam("who")),
                 [{"who": 1, "active": False}],
             )
-            await conn.exec_driver_sql("UPDATE t_authors SET active = false")
+            await conn.sa_connection.exec_driver_sql("UPDATE t_authors SET active = false")
 
-        assert [sql.split()[0] for sql, *_ in seen] == ["UPDATE"] * 3
-        assert seen[2][0] == "UPDATE t_authors SET active = false"
+        assert [sql.split()[0] for sql, *_ in seen] == ["UPDATE"] * 2
         assert all(0 <= seconds < 10 for _sql, seconds, *_ in seen)
 
     async def test_an_abandoned_stream_is_still_reported(self, engine):
@@ -134,26 +158,17 @@ class TestObserver:
         assert await engine.fetch_all(sa.select(Author))
 
     async def test_an_observer_attached_mid_statement_reports_no_uptime(self, sqlite_engine):
-        """The observer is captured once, at the start of the operation. If it was
-        None then, attaching one before the statement finishes must not make
-        `_observe` fire with a `start` of 0.0 and report the whole process uptime
-        as the duration — the statement began before any observer existed, so it
-        is simply not reported (F4)."""
+        """Every statement is timed whether or not an observer is attached, so one
+        attached while a statement runs reports that statement with its own
+        duration, never a `start` of 0.0 and the whole process uptime (F4)."""
         seen: list[tuple[str, float, int | None]] = []
-        original = sqlite_engine.driver.fetch
 
-        async def attach_then_fetch(*args, **kwargs):
+        def attach(*_args):
             sqlite_engine.observer = lambda *call: seen.append(call)
-            return await original(*args, **kwargs)
 
-        sqlite_engine.driver.fetch = attach_then_fetch
+        event.listen(sqlite_engine.sa_engine.sync_engine, "before_cursor_execute", attach)
         assert sqlite_engine.observer is None
 
-        await sqlite_engine.fetch_all(sa.select(Author))
-        assert seen == [], "the in-flight statement predates the observer"
-
-        # The next statement is wholly inside the observer's lifetime, so it is
-        # reported — with a real duration, not the uptime the bug produced.
         await sqlite_engine.fetch_all(sa.select(Author))
         assert len(seen) == 1
         assert 0 <= seen[0][1] < 10
@@ -174,91 +189,15 @@ class TestObserver:
         assert any("slow query" in record.message for record in caplog.records)
 
 
-_CURRENT: contextvars.ContextVar[str | None] = contextvars.ContextVar("span", default=None)
-
-
-class Spans:
-    """A stand-in tracer: what OpenTelemetry's `start_as_current_span` does to the
-    context, plus a record of what each span saw."""
-
-    def __init__(self):
-        self.spans: list[dict] = []
-
-    @contextmanager
-    def __call__(self, sql: str):
-        span = {"sql": sql, "error": None}
-        self.spans.append(span)
-        token = _CURRENT.set(sql)
-        try:
-            yield span
-        except BaseException as err:
-            span["error"] = err
-            raise
-        finally:
-            _CURRENT.reset(token)
-
-
-class TestAround:
-    async def test_every_round_trip_gets_a_span(self, engine):
-        spans = Spans()
-        engine.around = spans
-        await engine.fetch_all(sa.select(Author))
-        await engine.execute(sa.insert(Author.__table__).values(id=7301, name="a", active=True))
-        await engine.execute_many(
-            sa.insert(Author.__table__),
-            [{"id": 7302, "name": "b", "active": True}, {"id": 7303, "name": "c", "active": True}],
-        )
-        async with engine.begin() as conn:
-            await conn.execute(sa.delete(Author.__table__).where(Author.id > 7300))
-        assert [s["sql"].split()[0] for s in spans.spans] == ["SELECT", "INSERT", "INSERT", "DELETE"]
-        assert _CURRENT.get() is None
-
-    async def test_a_failed_statement_is_seen_by_the_span(self, engine):
-        spans = Spans()
-        engine.around = spans
-        with pytest.raises(sa.exc.IntegrityError):
-            await engine.execute(sa.insert(Author.__table__).values(id=1, name="dup", active=True))
-        assert isinstance(spans.spans[-1]["error"], sa.exc.IntegrityError)
-
-    async def test_a_stream_is_never_in_a_span_while_the_consumer_runs(self, engine):
-        """Held across a yield, the span would be current for the caller's own work."""
-        spans = Spans()
-        engine.around = spans
-        outside: list[str | None] = []
-        statement = sa.select(Author).order_by(Author.id)
-        async with engine.connect() as conn, aclosing(conn.fetch_iter(statement, chunk=2)) as rows:
-            async for _ in rows:
-                outside.append(_CURRENT.get())
-        assert outside == [None] * 4
-        assert len(spans.spans) >= 2, "one span per chunk round trip"
-
-    async def test_the_execute_stream_is_spanned_per_chunk_too(self, engine):
-        spans = Spans()
-        engine.around = spans
-        async with engine.connect() as conn:
-            result = await conn.stream(sa.select(Author.name).order_by(Author.id), chunk=2)
-            names = [row[0] async for row in result]
-        assert names == ["ada", "brian", "carol", "dan"]
-        assert len(spans.spans) >= 2
-
-    async def test_it_can_be_passed_to_the_constructor(self, sqlite_path):
-        spans = Spans()
-        async with sqlite_db(sqlite_path, around=spans) as db:
-            await seed(db)
-            await db.fetch_all(sa.select(Author))
-        assert any(s["sql"].startswith("SELECT") for s in spans.spans)
-
-
 class TestLogging:
     @pytest.mark.own_cache
-    async def test_compiling_and_hydrating_are_logged_at_debug(self, sqlite_path, caplog):
+    async def test_hydrating_is_logged_at_debug(self, sqlite_path, caplog):
         async with sqlite_db(sqlite_path) as db:
             await seed(db)
             with caplog.at_level(logging.DEBUG, logger="rowform"):
                 await db.fetch_all(sa.select(Author).limit(1))
 
         messages = [r.message for r in caplog.records if r.name == "rowform"]
-        assert any("compiled:" in m for m in messages)
         assert any("hydrator built:" in m for m in messages)
 
     @pytest.mark.own_cache
@@ -338,16 +277,25 @@ class TestTheObserverIsToldWhatTheCacheDid:
         assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
 
     async def test_writes_inside_a_scope(self, engine, statuses):
-        sets = [{"id": 8301, "name": "a", "active": True}]
+        sets = [{"id": 8301, "name": "a", "active": True}, {"id": 8304, "name": "b", "active": True}]
         async with engine.begin() as conn:
             for n in (8302, 8303):
                 await conn.execute(sa.insert(Author.__table__).values(id=n, name="a", active=True))
-            await conn.execute_many(sa.insert(Author.__table__), sets)
-        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT, CacheStats.CACHE_HIT]
+            await conn.execute(sa.insert(Author.__table__), sets[:1])
+            await conn.execute(sa.insert(Author.__table__), sets[1:] + [{**sets[0], "id": 8305}])
+        # A list of one is a single execute, compiled apart from the executemany
+        # seeding already compiled for this insert.
+        assert statuses == [
+            CacheStats.CACHE_MISS,
+            CacheStats.CACHE_HIT,
+            CacheStats.CACHE_MISS,
+            CacheStats.CACHE_HIT,
+        ]
 
-    async def test_a_hoisted_query_was_never_looked_up(self, engine, statuses):
+    async def test_a_hoisted_query_is_looked_up_as_its_statement(self, engine, statuses):
         await engine.fetch_all(engine.prepare(sa.select(Author)))
-        assert statuses == [None]
+        await engine.fetch_all(sa.select(Author))
+        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
 
 
 class TestAStatementWithNoCacheKey:
@@ -367,10 +315,26 @@ class TestAStatementWithNoCacheKey:
             with pytest.raises(rf.UncacheableStatementWarning):
                 await engine.fetch_all(uncacheable())
 
+    async def test_a_write_made_an_error_is_not_sent(self, engine):
+        """The warning is raised before the cursor runs the statement, so a caller
+        that catches it inside a transaction that then commits has written nothing."""
+
+        class UncacheableInsert(sa.sql.expression.Insert):
+            inherit_cache = False
+
+        insert = sa.insert(Author.__table__).values(id=50, name="zed", active=True)
+        insert.__class__ = UncacheableInsert
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", rf.UncacheableStatementWarning)
+            async with engine.begin() as conn:
+                with pytest.raises(rf.UncacheableStatementWarning):
+                    await conn.execute(insert)
+        assert await engine.fetch_all(sa.select(Author.id).where(Author.id == 50)) == []
+
     async def test_preparing_it_yourself_is_the_deliberate_form(self, engine, statuses):
         """A statement meant to compile per call (a multi-row `VALUES`) says so by
-        being prepared at the call; nothing is looked up, so nothing warns."""
+        being prepared at the call, and does not warn; the observer still hears."""
         with warnings.catch_warnings():
             warnings.simplefilter("error", rf.UncacheableStatementWarning)
             assert await engine.fetch_all(engine.prepare(uncacheable()))
-        assert statuses == [None]
+        assert statuses == [CacheStats.NO_CACHE_KEY]

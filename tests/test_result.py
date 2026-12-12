@@ -203,8 +203,28 @@ class TestNoResultSet:
             result = await conn.execute(
                 sa.insert(Author.__table__).values(id=80, name="p", active=True)
             )
-        assert result.rowcount == 1
+            core = await conn.sa_connection.execute(
+                sa.insert(Author.__table__).values(id=82, name="r", active=True)
+            )
+        assert result.rowcount == core.rowcount  # psycopg: -1, as Core
         assert result.returns_rows is False
+
+    async def test_a_result_set_reports_cores_rowcount_not_its_length(self, engine):
+        """The driver's figure: -1 for a sqlite SELECT, and for psycopg's SELECT
+        and INSERT ... RETURNING."""
+        insert = sa.insert(Author.__table__).returning(Author.id)
+        async with engine.begin() as conn:
+            for ours, core in [
+                (sa.select(Author), sa.select(Author)),
+                (
+                    insert.values(id=83, name="s", active=True),
+                    insert.values(id=84, name="t", active=True),
+                ),
+            ]:
+                result = await conn.execute(ours)
+                expected = await conn.sa_connection.execute(core)
+                assert len(result.all()) == len(expected.all())
+                assert result.rowcount == expected.rowcount
 
     async def test_reading_it_raises_rather_than_returning_empty(self, engine):
         async with engine.begin() as conn:
@@ -261,6 +281,46 @@ class TestStreaming:
             result = await conn.stream(sa.select(Author).order_by(Author.id))
             sizes = [len(p) async for p in result.partitions(3)]
         assert sizes == [3, 1]
+
+    async def test_chunk_is_the_yield_per_that_core_sizes_by(self, engine):
+        """`partitions()` and `fetchmany()` with no size take the stream's
+        `yield_per`, so `chunk=3` must size them as Core's `yield_per=3` does."""
+        statement = sa.select(Author).order_by(Author.id)
+        async with engine.connect() as conn:
+            ours = [len(p) async for p in (await conn.stream(statement, chunk=3)).partitions()]
+            core = await conn.sa_connection.stream(statement.execution_options(yield_per=3))
+            assert ours == [len(p) async for p in core.partitions()] == [3, 1]
+            fetched = await (await conn.stream(statement, chunk=3)).fetchmany()
+            core = await conn.sa_connection.stream(statement.execution_options(yield_per=3))
+            assert len(fetched) == len(await core.fetchmany()) == 3
+
+    async def test_a_yield_per_after_the_fact_is_the_fetch_size(self, engine, monkeypatch):
+        """What the driver is asked for at a time, which bounds memory: the
+        partitions out of Core's result, before rowform hydrates them."""
+        fetched: list[int] = []
+        partitions = rf.connection._partitions
+
+        async def recording(run, result, size):
+            async for part in partitions(run, result, size):
+                fetched.append(len(part))
+                yield part
+
+        monkeypatch.setattr(rf.connection, "_partitions", recording)
+        async with engine.connect() as conn:
+            result = (await conn.stream(sa.select(Author))).yield_per(3)
+            assert len([row async for row in result]) == 4
+            scalars = await conn.stream_scalars(sa.select(Author), chunk=3)
+            assert [len(p) async for p in scalars.partitions()] == [3, 1]
+        assert fetched == [3, 1, 3, 1]
+
+    @pytest.mark.parametrize("chunk", [0, -1])
+    async def test_an_impossible_chunk_is_refused_before_anything_runs(self, engine, chunk):
+        seen: list[object] = []
+        engine.observer = lambda *call: seen.append(call)
+        async with engine.connect() as conn:
+            with pytest.raises(rf.ConfigurationError, match=f"chunk must be at least 1, got {chunk}"):
+                await conn.stream(sa.select(Author), chunk=chunk)
+        assert seen == []
 
     async def test_a_zero_yield_per_is_refused_not_defaulted(self, engine):
         """`yield_per(0)` reaches the chunk factory as an explicit 0, a bad size —

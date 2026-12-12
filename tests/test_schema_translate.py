@@ -11,10 +11,8 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import engine_at, pg_url, sqlite_url
+from conftest import bound, create_all, drop_all, engine_at, pg_url, sqlite_url
 from sqlalchemy.engine.interfaces import CacheStats
-
-import rowform as rf
 
 #: Declared in a schema that does not exist; every test reaches it through a map.
 ITEMS = sa.Table(
@@ -45,11 +43,11 @@ def url(request) -> str:
 async def plain(url):
     """An engine with no map, and the real table holding two rows."""
     async with engine_at(url) as db:
-        await db.drop_all(REAL.metadata)
-        await db.create_all(REAL.metadata)
+        await drop_all(db, REAL.metadata)
+        await create_all(db, REAL.metadata)
         await db.execute(sa.insert(REAL), [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}])
         yield db
-        await db.drop_all(REAL.metadata)
+        await drop_all(db, REAL.metadata)
 
 
 @pytest.fixture
@@ -94,16 +92,14 @@ class TestAScopesMap:
     async def test_set_on_a_connection_rowform_is_bound_to(self, plain):
         async with plain.sa_engine.connect() as sa_conn:
             await sa_conn.execution_options(schema_translate_map=HOME)
-            async with plain.connect(bind=sa_conn) as conn:
+            async with bound(plain, sa_conn) as conn:
                 assert await conn.fetch_all(ALL) == [(1, "a"), (2, "b")]
 
-    async def test_a_query_hoisted_without_the_map_is_refused(self, plain):
-        """It was compiled with the schema written in, so it cannot be translated;
-        running it would read the model's schema and say nothing."""
+    async def test_a_query_hoisted_without_the_map_takes_the_scopes(self, plain):
+        """It runs as its statement, which Core translates where it runs."""
         hoisted = plain.prepare(ALL)
         async with plain.begin(schema_translate_map=HOME) as conn:
-            with pytest.raises(rf.ConfigurationError, match="schema_translate_map"):
-                await conn.fetch_all(hoisted)
+            assert await conn.fetch_all(hoisted) == [(1, "a"), (2, "b")]
 
 
 class TestAStatementsMap:
@@ -214,7 +210,7 @@ class TestCopyIn:
         assert await mapped.copy_in(ITEMS, [{"id": 3, "name": "c"}]) == 1
         assert await mapped.fetch_all(sa.select(REAL.c.id)) == [1, 2, 3]
 
-    async def test_a_scopes_map_over_the_engines(self, mapped, elsewhere):
+    async def test_a_connections_map_over_the_engines(self, mapped, elsewhere):
         async with mapped.begin(schema_translate_map={"tenant": "rf_elsewhere"}) as conn:
             await conn.copy_in(ITEMS, [{"id": 3, "name": "c"}])
         assert await mapped.fetch_all(sa.select(elsewhere.c.id)) == [3]

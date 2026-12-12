@@ -1,8 +1,8 @@
 """Connection scopes, transactions and savepoints, on both backends.
 
-All three are SQLAlchemy's — `engine.begin()`, `conn.begin_nested()`,
-`conn.commit()` — with rowform's statements running on the driver connection
-underneath. So what is being asserted here is that the two halves agree: that a
+All three are SQLAlchemy's — `AsyncEngine.begin()`, `begin_nested()`, `commit()` —
+with rowform's statements running through Core on the same connection. So what
+is being asserted here is that the two halves agree: that a
 savepoint SQLAlchemy opened contains writes rowform issued, and that rolling one
 back discards them.
 """
@@ -95,11 +95,9 @@ class TestVisibility:
     async def test_invisible_to_other_connections_until_commit(self, engine):
         async with engine.begin() as tx:
             await tx.execute(sa.insert(Author.__table__).values(id=50, name="x", active=True))
-            async with engine._connection() as conn:
-                rows, _ = await engine.driver.fetch(
-                    conn, "SELECT count(*) FROM t_authors", (), False
-                )
-                assert rows[0][0] == 4
+            async with engine.sa_engine.connect() as other:
+                count = await other.exec_driver_sql("SELECT count(*) FROM t_authors")
+                assert count.scalar() == 4
 
 
 class TestReadsInsideScopes:
@@ -120,29 +118,15 @@ class TestReadsInsideScopes:
             assert (await conn.fetch_one(sa.select(Author).order_by(Author.id))).name == "ada"
             assert await conn.fetch_one(count_authors()) == 4
 
-    async def test_the_engine_and_the_scope_share_compiled_queries(self, engine):
+    async def test_the_engine_and_the_scope_share_plans(self, engine):
         statement = sa.select(Author).order_by(Author.id)
         await engine.fetch_all(statement)
-        compiled = dict(engine._queries)
+        planned = engine.cached_statements
         async with engine.begin() as conn:
             await conn.fetch_all(statement)
-        assert engine._queries == compiled, "the scope recompiled the statement"
-
-    async def test_a_raw_string_runs_on_the_pinned_connection(self, engine):
-        async with engine.begin() as conn:
-            await conn.exec_driver_sql("DELETE FROM t_tags")
-            assert await conn.fetch_one(sa.select(sa.func.count()).select_from(Tag)) == 0
-
-    async def test_execute_many_inside_a_scope(self, engine):
-        async with engine.begin() as conn:
-            await conn.execute_many(
-                sa.insert(Tag.__table__),
-                [{"id": 300 + i, "book_id": 10, "label": "l"} for i in range(3)],
-            )
-        assert await engine.fetch_one(sa.select(sa.func.count()).select_from(Tag)) == 5
+        assert engine.cached_statements == planned, "the scope planned the statement again"
 
     async def test_execute_with_a_list_is_an_executemany(self, engine):
-        """SQLAlchemy's spelling of `execute_many`."""
         async with engine.begin() as conn:
             result = await conn.execute(
                 sa.insert(Tag.__table__),
@@ -155,9 +139,9 @@ class TestReadsInsideScopes:
 class TestSavepoints:
     async def test_a_nested_block_reports_itself(self, engine):
         async with engine.begin() as conn:
-            assert conn.in_nested_transaction() is False
+            assert conn.sa_connection.in_nested_transaction() is False
             async with conn.begin_nested() as sp:
-                assert conn.in_nested_transaction() is True
+                assert conn.sa_connection.in_nested_transaction() is True
                 assert sp.is_active is True
 
     async def test_inner_failure_keeps_the_outer_work(self, engine):
@@ -197,59 +181,6 @@ class TestSavepoints:
             assert await conn.fetch_one(count_authors()) == 4
 
 
-class TestTheFootgunGuard:
-    """`engine.fetch_all()` inside a scope would take a *different* pooled
-    connection, miss the uncommitted writes, and not roll back with the block —
-    producing plausible wrong results rather than an error."""
-
-    async def test_engine_fetch_all_inside_a_scope_raises(self, engine):
-        async with engine.begin():
-            with pytest.raises(RuntimeError, match="different pooled connection"):
-                await engine.fetch_all(sa.select(Author))
-
-    async def test_it_guards_connect_too(self, engine):
-        async with engine.connect():
-            with pytest.raises(RuntimeError, match="different pooled connection"):
-                await engine.fetch_all(sa.select(Author))
-
-    @pytest.mark.parametrize("method", ["execute", "scalar", "scalars"])
-    async def test_the_write_one_shots_are_guarded_too(self, engine, method):
-        """Worse than a stale read: these check out on their own and *commit*, so
-        inside a scope they would survive its rollback — and on a pool of one they
-        would deadlock waiting for the connection the scope is holding."""
-        async with engine.begin():
-            with pytest.raises(RuntimeError, match="different pooled connection"):
-                await getattr(engine, method)(sa.select(Author))
-
-    async def test_execute_many_is_guarded_too(self, engine):
-        async with engine.begin():
-            with pytest.raises(RuntimeError, match="different pooled connection"):
-                await engine.execute_many(
-                    sa.insert(Author.__table__), [{"id": 60, "name": "n", "active": True}]
-                )
-
-    async def test_the_engine_works_again_after_the_block(self, engine):
-        async with engine.begin():
-            pass
-        assert len(await engine.fetch_all(sa.select(Author))) == 4
-
-    async def test_the_guard_is_scoped_to_the_same_engine(self, engine, sqlite_path):
-        """`other` is seeded here rather than relied upon: when `engine` is the
-        postgres parametrisation nothing has touched the sqlite file, so an
-        unseeded read would pass by returning [] whatever the guard did."""
-        async with sqlite_db(sqlite_path) as other:
-            await seed(other)
-            async with engine.begin():
-                rows = await other.fetch_all(sa.select(Author).order_by(Author.id))
-        assert [a.name for a in rows] == ["ada", "brian", "carol", "dan"]
-
-    async def test_active_connection_tracks_the_innermost_scope(self, engine):
-        assert rf.active_connection() is None
-        async with engine.begin() as conn:
-            assert rf.active_connection() is conn
-        assert rf.active_connection() is None
-
-
 class TestScopeOptions:
     """Options are SQLAlchemy's `execution_options`, so what a backend will and
     will not honour is SQLAlchemy's answer rather than a table maintained here."""
@@ -265,15 +196,7 @@ class TestScopeOptions:
 
     async def test_no_options_is_a_plain_block(self, sqlite_engine):
         async with sqlite_engine.begin() as conn:
-            assert conn.in_nested_transaction() is False
-
-    async def test_options_are_refused_on_a_borrowed_connection(self, sqlite_engine):
-        async with sqlite_engine.connect() as conn:
-            with pytest.raises(rf.ConfigurationError, match="did not open"):
-                async with sqlite_engine.connect(
-                    bind=conn.sa_connection, isolation_level="SERIALIZABLE"
-                ):
-                    pass
+            assert conn.sa_connection.in_nested_transaction() is False
 
 
 class TestSqliteBeginCost:
@@ -305,7 +228,8 @@ class TestSqliteBeginCost:
             await conn.fetch_all(sa.select(Author))
 
         select = next(i for i, hop in enumerate(hops) if "SELECT" in hop)
-        assert hops[:select] == ["execute BEGIN"], hops
+        # `cursor` is the SELECT's own, through Core's adapter.
+        assert hops[:select] == ["execute BEGIN", "cursor"], hops
 
     async def test_wrapping_one_engine_twice_still_sends_one_begin(self, sqlite_engine, monkeypatch):
         """A second registration would send `BEGIN` twice, which pysqlite rejects."""
@@ -360,7 +284,7 @@ class TestSqliteEnginesThatShareAPool:
 
 
 class TestTheConnectionSurface:
-    """What a scope passes through to the `AsyncConnection` under it."""
+    """What a `Connection` passes through to the `AsyncConnection` under it."""
 
     async def test_scalar_is_the_first_column_of_the_first_row(self, engine):
         async with engine.connect() as conn:
@@ -368,7 +292,7 @@ class TestTheConnectionSurface:
             assert await conn.scalar(sa.select(Author.name).where(Author.id == 99)) is None
 
     async def test_begin_is_sqlalchemys_own_transaction(self, engine):
-        async with engine.connect() as conn, conn.begin():
+        async with engine.connect() as conn, conn.sa_connection.begin():
             await conn.execute(sa.insert(Author.__table__).values(id=9, name="i", active=True))
         assert await engine.fetch_all(sa.select(Author.name).where(Author.id == 9)) == ["i"]
 
@@ -376,34 +300,15 @@ class TestTheConnectionSurface:
         """A schema map that points the default schema somewhere that does not exist
         makes the next read fail: the option was read, not merely stored."""
         async with engine.connect() as conn:
-            assert await conn.execution_options(schema_translate_map={None: "nowhere"}) is conn
+            await conn.sa_connection.execution_options(schema_translate_map={None: "nowhere"})
             with pytest.raises(sa.exc.DBAPIError):
                 await conn.fetch_all(sa.select(Author))
-
-    async def test_closing_an_owned_connection(self, engine):
-        async with engine.connect() as conn:
-            assert not conn.closed
-            await conn.close()
-            assert conn.closed
-        assert len(await engine.fetch_all(sa.select(Author))) == 4
-
-    async def test_repr_says_whose_it_is(self, engine):
-        async with engine.connect() as conn:
-            assert repr(conn) == "<Connection open>"
-            async with engine.sa_engine.connect() as their, engine.connect(bind=their) as bound:
-                assert repr(bound) == "<Connection bound>"
 
 
 def _who(literal=None):
     """A read whose answer depends on the value sent: a bind or a literal."""
     match = sa.bindparam("who") if literal is None else literal
     return sa.select(Author.name).where(Author.id == match)
-
-
-def _in_driver_style(engine, sql):
-    """`sql` with its one `?` in the driver's own placeholder style."""
-    mark = {"qmark": "?", "numeric_dollar": "$1"}.get(engine.dialect.paramstyle, "%s")
-    return sql.replace("?", mark)
 
 
 class TestTheScopeSendsThisStatementsValues:
@@ -440,14 +345,14 @@ class TestTheScopeSendsThisStatementsValues:
             await conn.execute(rename.values(name="x"), {"who": 1})
             await conn.execute(sa.update(Author.__table__).where(Author.id == 2).values(name="y"))
             await conn.execute(sa.update(Author.__table__).where(Author.id == 3).values(name="z"))
-            await conn.execute_many(
+            await conn.execute(
                 sa.update(Author.__table__)
                 .where(Author.id == sa.bindparam("who"))
                 .values(active=sa.bindparam("on")),
                 [{"who": 1, "on": False}, {"who": 4, "on": False}],
             )
             for name, who in [("p", 2), ("q", 3)]:
-                await conn.execute_many(
+                await conn.execute(
                     sa.update(Author.__table__)
                     .where(Author.id == sa.bindparam("who"))
                     .values(name=name),
@@ -456,20 +361,3 @@ class TestTheScopeSendsThisStatementsValues:
         assert await engine.fetch_all(
             sa.select(Author.name, Author.active).order_by(Author.id)
         ) == [("x", False), ("p", True), ("q", False), ("dan", False)]
-
-    async def test_driver_sql_takes_the_drivers_parameters(self, engine):
-        async with engine.begin() as conn:
-            result = await conn.exec_driver_sql(
-                _in_driver_style(engine, "UPDATE t_authors SET name = 'x' WHERE id = ?"), (1,)
-            )
-            assert result.rowcount == 1
-        assert await engine.fetch_all(sa.select(Author.name).where(Author.id == 1)) == ["x"]
-
-    async def test_a_driver_sql_error_names_its_statement_and_parameters(self, engine):
-        sql = _in_driver_style(engine, "SELECT no_such_column FROM t_authors WHERE id = ?")
-        with pytest.raises(sa.exc.DBAPIError) as caught:
-            async with engine.connect() as conn:
-                await conn.exec_driver_sql(sql, (1,))
-        assert caught.value.statement == sql
-        assert caught.value.params == (1,)
-        assert caught.value.orig is not None

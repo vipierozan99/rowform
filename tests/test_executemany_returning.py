@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, engine_at, pg_url, sqlite_url
-
-import rowform as rf
+from conftest import Author, create_all, drop_all, engine_at, pg_url, sqlite_url
 
 ITEMS = sa.Table(
     "t_many_returning",
@@ -34,10 +32,10 @@ def url(request) -> str:
 async def db(url):
     # Two rows a statement, so five sets take three round trips.
     async with engine_at(url, insertmanyvalues_page_size=2) as db:
-        await db.drop_all(ITEMS.metadata)
-        await db.create_all(ITEMS.metadata)
+        await drop_all(db, ITEMS.metadata)
+        await create_all(db, ITEMS.metadata)
         yield db
-        await db.drop_all(ITEMS.metadata)
+        await drop_all(db, ITEMS.metadata)
 
 
 async def _core(db, statement, parameters):
@@ -131,7 +129,7 @@ class TestAnUpdateOrDelete:
         sets = [{"n": "a"}, {"n": "b"}]
         with pytest.raises(sa.exc.StatementError, match="RETURNING when executemany"):
             await _core(db, statement, sets)
-        with pytest.raises(rf.StatementError, match="RETURNING"):
+        with pytest.raises(sa.exc.StatementError, match="RETURNING when executemany"):
             await db.execute(statement, sets)
 
     async def test_without_returning_still_runs(self, db):

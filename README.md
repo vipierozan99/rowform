@@ -23,11 +23,11 @@ users = await db.fetch_all(sa.select(User).where(User.name.like("a%")))   # list
 ```
 
 `User` is one declaration doing three jobs: `User.__table__` is a real `sa.Table`
-(for `create_all()`, `Inspector`, Alembic); `sa.select(User)` and `User.id > 100` are
+(for `metadata.create_all()`, `Inspector`, Alembic); `sa.select(User)` and `User.id > 100` are
 real Core expressions; `user.id` is an `int` on a plain dataclass. SQLAlchemy Core
-compiles every statement, and SQLAlchemy's engine owns the pool and the
-transactions. rowform takes the driver's rows and fills dataclasses with a
-generated function — no `Row`, no `Session`, no instance state.
+compiles and executes every statement, and SQLAlchemy's engine owns the pool and
+the transactions. rowform takes the rows Core decoded and fills dataclasses with a
+generated function — no `Session`, no instance state.
 
 > **Status: early.** Tested against sqlite, asyncpg and psycopg; benchmarked;
 > not on PyPI; never run in production. Requires `sqlalchemy>=2.1.9,<2.2`.
@@ -54,14 +54,14 @@ can run inside a transaction you already have — an `AsyncConnection` or an
 async with Session() as session, session.begin():
     session.add(AuditRow(...))
     await session.flush()                            # rowform will not flush for you
-    async with db.connect(bind=session) as conn:
-        users = await conn.fetch_all(sa.select(User))
+    conn = rf.Connection(db, await session.connection())
+    users = await conn.fetch_all(sa.select(User))
 ```
 
-**Values are SQLAlchemy's.** Each selected column decodes through its own dialect
-`result_processor`, so a `DateTime` on sqlite or a `Numeric` on postgres comes back
-exactly as it would through `Row`. The suite checks this against Core as an oracle
-over generated statements.
+**Values are SQLAlchemy's.** Core runs every statement and decodes every row, so a
+`DateTime` on sqlite or a `Numeric` on postgres comes back exactly as it would
+through `Row`. The suite checks this against Core as an oracle over generated
+statements.
 
 ## Reading
 
@@ -89,12 +89,15 @@ upstream `IteratorResult`, so `.scalars()`, `.mappings()`, `.partitions()`,
 `row.name` and `NoResultFound` are the real implementations. That is what lets
 existing code move over a query at a time.
 
-## Scopes
+## Transactions
+
+`db.begin()` and `db.connect()` are `AsyncEngine`'s, yielding an `rf.Connection`;
+the transaction, `BEGIN`, `COMMIT` and `SAVEPOINT` are SQLAlchemy's.
 
 ```python
-users = await db.fetch_all(stmt)          # one-shot: pooled connection, no transaction
+users = await db.fetch_all(stmt)          # one-shot: a pooled connection, one statement
 
-async with db.begin() as conn:            # begin-once: commit on exit, rollback on error
+async with db.begin() as conn:            # commit on exit, rollback on error
     await conn.execute(sa.update(Account).where(...))
     rows = await conn.fetch_all(sa.select(Account))
     async with conn.begin_nested():       # a savepoint
@@ -105,32 +108,39 @@ async with db.connect() as conn:          # commit-as-you-go, like AsyncConnecti
     await conn.commit()
 ```
 
-A one-shot `fetch_all`/`fetch_one` on a `SELECT` takes a pooled connection
-directly and runs outside any transaction: one snapshot, no `BEGIN`/`COMMIT` (on
-asyncpg, except the run that first prepares the statement on that connection), no
-isolation level. A read that needs either belongs in a scope. Calling `db.fetch_*`
-*inside* a scope raises rather than silently reading from another connection.
+On a connection you opened yourself, `rf.Connection(db, sa_conn)` does the same; it
+takes one from the engine `db` wraps, or from an `execution_options()` copy of it,
+and refuses any other. A one-shot
+`fetch_all`/`fetch_one` on a `SELECT` runs in a transaction as Core runs one,
+except on sqlite, where rowform sends no `BEGIN` before it: one statement, one
+snapshot. A read that needs a transaction or an isolation level goes through a
+connection: `db.begin(isolation_level="REPEATABLE READ")`. Inside one, `db.fetch_*`
+runs on another pooled connection, outside its transaction.
 
-The `BEGIN`, `COMMIT` and `SAVEPOINT` are SQLAlchemy's. On aiosqlite, wrapping an
-engine registers SQLAlchemy's documented pysqlite recipe on it (`isolation_level=None`
-plus an explicit `BEGIN`), without which savepoints land outside their transaction;
-this applies to every user of that engine.
+On aiosqlite, wrapping an engine registers SQLAlchemy's documented pysqlite recipe
+on it (`isolation_level=None` plus an explicit `BEGIN`), without which savepoints
+land outside their transaction; this applies to every user of that engine.
 
 ## Writing and schema
 
 ```python
 await db.execute(sa.insert(User).values(name="ada"))
-await db.execute_many(sa.insert(User), [{...}, {...}])
+await db.execute(sa.insert(User), [{...}, {...}])          # executemany, as in Core
 rows = await db.fetch_all(sa.insert(User).values(name="ada").returning(User))
 await db.copy_in(User.__table__, rows)          # postgres COPY
-
-await db.create_all(Base.metadata)              # bootstrap; Alembic: target_metadata = Base.metadata
 ```
+
+Schema is SQLAlchemy's: `Base.metadata.create_all` through `conn.run_sync`, or
+Alembic with `target_metadata = Base.metadata`.
 
 Driver errors are SQLAlchemy's: a unique violation raises `sa.exc.IntegrityError`, with
 the driver's exception as `.orig`.
 
 ## Performance
+
+These numbers predate rowform executing through Core and are to be re-recorded.
+rowform now runs Core's execution path and its result layer, then hydrates, so a
+read costs Core's plus the hydration pass; expect it above Core, not level with it.
 
 Medians, ms per read of 1000 rows (`@1` is one row), one contender per process, GC
 off, pinned cores, CPU boost off, byte-identical output enforced before timing.
@@ -148,18 +158,20 @@ postgres 16 (asyncpg, loopback):
 | SQLAlchemy Core | 1.278 | 2.189 | 4.273 | | 1.00x |
 | SQLAlchemy ORM | 6.780 | 11.412 | 12.144 | | 5.31x / 5.21x / 2.84x |
 
-**rowform costs about what Core costs and returns typed dataclasses where Core
-returns tuples; the ORM costs 2–6x.** It is not faster than Core's result layer:
-SQLAlchemy 2.0 builds `Row` in C, and a plain dataclass constructor matches the
-generated hydrator. The idiomatic margin is skipping SQLAlchemy's execution path and
-a dict pass before serialization. All of this is CPU on loopback; over a real network
+**rowform costs Core's read plus building the dataclasses, and returns typed
+dataclasses where Core returns tuples; the ORM costs several times more.** It is
+not faster than Core: it runs Core's whole path first. The table above, from
+before that, shows rowform level with Core and an idiomatic margin that came from
+skipping SQLAlchemy's execution path, which rowform no longer does. All of this is
+CPU on loopback; over a real network
 the round trips dominate and every row above converges. The sqlite table, the
 recipe, the gates and the lessons are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## What it costs
 
-- **SQLAlchemy is a hard dependency**, and rowform reads its private compiler and
-  result internals (listed in `pyproject.toml`), hence the `<2.2` pin.
+- **SQLAlchemy is a hard dependency**, and rowform reads some of its private
+  compiler, result and event internals (listed in `pyproject.toml`), hence the
+  `<2.2` pin.
 - **Every model carries a metaclass**, so `class User(Base, ABC)` and `Protocol`
   mixing raise `TypeError`. A decorator would compose but erases field types.
 - **No relationships, no unit of work.** You write every join; insert ordering and
@@ -171,7 +183,7 @@ recipe, the gates and the lessons are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md
 
 ## Documentation
 
-- [docs/GUIDE.md](docs/GUIDE.md) — recipes: FastAPI, pagination, streaming, `bind=`, Alembic and live migrations, pgbouncer, testing
+- [docs/GUIDE.md](docs/GUIDE.md) — recipes: FastAPI, pagination, streaming, sessions, Alembic and live migrations, pgbouncer, testing
 - [docs/API.md](docs/API.md) — every public name and what it returns
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — the numbers, how they are taken, what went wrong before
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)

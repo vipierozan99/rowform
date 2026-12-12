@@ -13,13 +13,11 @@ row for row and type for type, is broken however elegantly it chunks.
 
 from __future__ import annotations
 
-from contextlib import aclosing
-
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Book, Wide, engine_at, pg_url, seed, sqlite_db
 
-import rowform
+import rowform as rf
 
 
 async def collect(iterator):
@@ -96,7 +94,7 @@ class TestAliases:
     """
 
     async def test_a_self_join_through_an_alias_streams_as_models(self, engine):
-        mgr = rowform.alias(Author, "mgr")
+        mgr = rf.alias(Author, "mgr")
         statement = (
             sa.select(Author, mgr).join(mgr, mgr.id == Author.id).order_by(Author.id)
         )
@@ -108,7 +106,7 @@ class TestAliases:
             assert isinstance(aliased, Author)
 
     async def test_a_cte_marked_with_of_streams_as_models(self, engine):
-        active = rowform.alias(
+        active = rf.alias(
             Author, of=sa.select(Author).where(Author.active).cte("act_stream")
         )
         statement = sa.select(active).order_by(active.id)
@@ -127,18 +125,18 @@ class TestChunking:
         )
 
     async def test_it_really_arrives_in_chunks(self, engine, monkeypatch):
-        """Otherwise this is `fetch_all` with extra steps. One yield of the driver
-        hook is one server fetch, so N rows at chunk=1 must be N yields."""
-        original = type(engine.driver).stream
+        """Otherwise this is `fetch_all` with extra steps. One partition of Core's
+        stream is one fetch, so N rows at chunk=1 must be N partitions."""
+        original = rf.engine._partitions
         yields = 0
 
-        async def counting(self, conn, sql, params, chunk, query):
+        async def counting(*args):
             nonlocal yields
-            async for item in original(self, conn, sql, params, chunk, query):
+            async for item in original(*args):
                 yields += 1
                 yield item
 
-        monkeypatch.setattr(type(engine.driver), "stream", counting)
+        monkeypatch.setattr(rf.engine, "_partitions", counting)
         rows = await collect(engine.fetch_iter(sa.select(Author.id), chunk=1))
         assert len(rows) > 1
         assert yields == len(rows)
@@ -149,7 +147,7 @@ class TestChunking:
 
     @pytest.mark.parametrize("chunk", [0, -1])
     async def test_an_impossible_chunk_is_refused(self, engine, chunk):
-        with pytest.raises(rowform.ConfigurationError, match="chunk must be at least 1"):
+        with pytest.raises(rf.ConfigurationError, match="chunk must be at least 1"):
             await collect(engine.fetch_iter(sa.select(Author), chunk=chunk))
 
 
@@ -161,22 +159,20 @@ class TestConnectionHandling:
             break
         assert await engine.fetch_all(sa.select(Author))
 
-    async def test_closing_the_iterator_closes_the_driver_cursor_first(self, engine, monkeypatch):
+    async def test_closing_the_iterator_closes_the_cursor_first(self, engine, monkeypatch):
         """`async for` does not close an inner generator, so without this the
         cursor lingered until GC, after its connection was released: on sqlite it
         kept the file's lock past the scope."""
-        driver_stream = engine.driver.stream
+        from sqlalchemy.ext.asyncio import AsyncResult
+
+        original = AsyncResult.close
         closed = []
 
-        async def spy(*args):
-            try:
-                async with aclosing(driver_stream(*args)) as inner:
-                    async for batch in inner:
-                        yield batch
-            finally:
-                closed.append(True)
+        async def spy(self):
+            closed.append(True)
+            await original(self)
 
-        monkeypatch.setattr(engine.driver, "stream", spy)
+        monkeypatch.setattr(AsyncResult, "close", spy)
         async with engine.connect() as conn:
             rows = conn.fetch_iter(sa.select(Author), chunk=1)
             async for _ in rows:
@@ -184,19 +180,56 @@ class TestConnectionHandling:
             await rows.aclose()
             assert closed == [True]
 
+    async def test_closing_an_unread_stream_closes_cores_cursor(self, engine):
+        """Closing rowform's `AsyncResult` before reading a row must close Core's, as
+        closing Core's own does: the server-side cursor goes either way."""
+        async with engine.begin() as conn:
+            core = await _cursors_left(conn, conn.sa_connection.stream(sa.select(Author.__table__)))
+            ours = await _cursors_left(conn, conn.stream(sa.select(Author)))
+        assert ours == core
+
+    @pytest.mark.parametrize("track", ["stream", "fetch_iter"])
+    async def test_a_statement_it_cannot_plan_closes_its_cursor(self, engine, track):
+        """The plan is made after Core opened the stream; refusing it must not leave
+        the cursor open on a connection the caller goes on using."""
+        unplannable = sa.select(sa.text("id, name")).select_from(Author.__table__)
+
+        async def refused(conn):
+            with pytest.raises(rf.PlanError):
+                if track == "stream":
+                    await conn.stream(unplannable)
+                else:
+                    await anext(conn.fetch_iter(unplannable))
+
+        async with engine.begin() as conn:
+            core = await _cursors_left(conn, conn.sa_connection.stream(sa.select(Author.__table__)))
+            assert await _cursors_left(conn, refused(conn)) == core
+            assert len(await conn.fetch_all(sa.select(Author))) == 4
+
+    async def test_a_stream_that_fails_while_read_closes_its_cursor(self, engine):
+        """An error raised while reading ends the stream, so its cursor goes as a
+        closed Core stream's does: on sqlite an open read holds the lock every
+        other connection's write waits on."""
+
+        async def failed(conn):
+            result = (await conn.stream(sa.select(Author))).yield_per(0)
+            with pytest.raises(rf.ConfigurationError):
+                await anext(aiter(result))
+
+        async with engine.begin() as conn:
+            core = await _cursors_left(conn, conn.sa_connection.stream(sa.select(Author.__table__)))
+            assert await _cursors_left(conn, failed(conn)) == core
+        async with engine.sa_engine.connect() as one, engine.sa_engine.connect() as other:
+            for conn in (one, other):
+                await conn.execute(sa.update(Author.__table__).values(active=True))
+                await conn.commit()
+
     async def test_repeated_streams_do_not_exhaust_the_pool(self, sqlite_path, seeded_sqlite):
         async with sqlite_db(sqlite_path, pool_size=1, max_overflow=1) as db:
             for _ in range(6):
                 async for _row in db.fetch_iter(sa.select(Author), chunk=1):
                     break
             assert await db.fetch_all(sa.select(Author))
-
-    async def test_it_is_refused_on_the_engine_inside_a_transaction(self, engine):
-        """Same reason `fetch_all` is: it would take a different pooled connection
-        and miss the transaction's uncommitted writes."""
-        async with engine.begin():
-            with pytest.raises(rowform.EngineStateError, match="fetch_iter"):
-                await collect(engine.fetch_iter(sa.select(Author)))
 
     async def test_streaming_inside_a_transaction_sees_its_writes(self, engine):
         async with engine.begin() as conn:
@@ -215,7 +248,7 @@ class TestConnectionHandling:
 class TestStatementsItRefuses:
     async def test_a_statement_that_returns_no_rows(self, engine):
         statement = sa.insert(Author.__table__).values(id=8100, name="ada", active=True)
-        with pytest.raises(rowform.StatementError, match="produces no rows"):
+        with pytest.raises(rf.StatementError, match="produces no rows"):
             await collect(engine.fetch_iter(statement))
 
     async def test_returning_streams_on_sqlite_and_asyncpg(self, streamable_engine):
@@ -230,10 +263,8 @@ class TestStatementsItRefuses:
         streamed = await collect(streamable_engine.fetch_iter(statement, chunk=1))
         assert [a.name for a in streamed] == ["barbara"]
 
-    async def test_psycopg_refuses_returning_with_a_reason(self, pg_dsn):
-        """Postgres cannot DECLARE a cursor for a write, so this fails as an
-        `UnsupportedError` naming the alternative rather than as a syntax error
-        from the server."""
+    async def test_psycopg_refuses_returning_as_core_does(self, pg_dsn):
+        """Postgres cannot DECLARE a cursor for a write; the server says so."""
         async with engine_at(pg_url(pg_dsn, "psycopg")) as db:
             await seed(db)
             statement = (
@@ -241,7 +272,7 @@ class TestStatementsItRefuses:
                 .values(id=8300, name="edsger", active=True)
                 .returning(Author.__table__)
             )
-            with pytest.raises(rowform.UnsupportedError, match="only DECLARE one for a SELECT"):
+            with pytest.raises(sa.exc.ProgrammingError, match="DECLARE"):
                 await collect(db.fetch_iter(statement))
 
     async def test_psycopg_streams_nested_on_one_connection(self, pg_dsn):
@@ -274,9 +305,33 @@ class TestStatementsItRefuses:
 
 
 class TestObserver:
+    @pytest.mark.parametrize("read", [0, 2, 4], ids=["unread", "part", "all"])
+    async def test_the_compatibility_stream_reports_once_however_much_is_read(self, engine, read):
+        seen: list[tuple[str, float, int | None]] = []
+        engine.observer = lambda *call: seen.append(call)
+        async with engine.begin() as conn:
+            result = await conn.stream(sa.select(Author).order_by(Author.id), chunk=1)
+            rows = [await result.fetchone() for _ in range(read)]
+            await result.close()
+        engine.observer = None
+        assert len(seen) == 1
+        assert len(rows) == read
+
     async def test_a_stream_reports_once_with_the_total(self, engine):
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
         rows = await collect(engine.fetch_iter(sa.select(Author), chunk=1))
         assert len(seen) == 1
         assert seen[0][2] == len(rows)
+
+
+async def _cursors_left(conn, opened) -> int:
+    """How many more server-side cursors are open once `opened` has run and the
+    stream it returned, if any, is closed unread. sqlite has no such count: 0."""
+    postgres = conn.sa_connection.dialect.name == "postgresql"
+    count = sa.text("SELECT count(*) FROM pg_cursors")
+    before = await conn.sa_connection.scalar(count) if postgres else 0
+    result = await opened
+    if result is not None:
+        await result.close()
+    return await conn.sa_connection.scalar(count) - before if postgres else 0
