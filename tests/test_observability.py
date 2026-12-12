@@ -277,13 +277,20 @@ class TestTheObserverIsToldWhatTheCacheDid:
         assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
 
     async def test_writes_inside_a_scope(self, engine, statuses):
-        sets = [{"id": 8301, "name": "a", "active": True}]
+        sets = [{"id": 8301, "name": "a", "active": True}, {"id": 8304, "name": "b", "active": True}]
         async with engine.begin() as conn:
             for n in (8302, 8303):
                 await conn.execute(sa.insert(Author.__table__).values(id=n, name="a", active=True))
-            await conn.execute(sa.insert(Author.__table__), sets)
-        # Core compiles an executemany apart from a single execute.
-        assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT, CacheStats.CACHE_MISS]
+            await conn.execute(sa.insert(Author.__table__), sets[:1])
+            await conn.execute(sa.insert(Author.__table__), sets[1:] + [{**sets[0], "id": 8305}])
+        # A list of one is a single execute, compiled apart from the executemany
+        # seeding already compiled for this insert.
+        assert statuses == [
+            CacheStats.CACHE_MISS,
+            CacheStats.CACHE_HIT,
+            CacheStats.CACHE_MISS,
+            CacheStats.CACHE_HIT,
+        ]
 
     async def test_a_hoisted_query_is_looked_up_as_its_statement(self, engine, statuses):
         await engine.fetch_all(engine.prepare(sa.select(Author)))
@@ -307,6 +314,22 @@ class TestAStatementWithNoCacheKey:
             warnings.simplefilter("error", rf.UncacheableStatementWarning)
             with pytest.raises(rf.UncacheableStatementWarning):
                 await engine.fetch_all(uncacheable())
+
+    async def test_a_write_made_an_error_is_not_sent(self, engine):
+        """The warning is raised before the cursor runs the statement, so a caller
+        that catches it inside a transaction that then commits has written nothing."""
+
+        class UncacheableInsert(sa.sql.expression.Insert):
+            inherit_cache = False
+
+        insert = sa.insert(Author.__table__).values(id=50, name="zed", active=True)
+        insert.__class__ = UncacheableInsert
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", rf.UncacheableStatementWarning)
+            async with engine.begin() as conn:
+                with pytest.raises(rf.UncacheableStatementWarning):
+                    await conn.execute(insert)
+        assert await engine.fetch_all(sa.select(Author.id).where(Author.id == 50)) == []
 
     async def test_preparing_it_yourself_is_the_deliberate_form(self, engine, statuses):
         """A statement meant to compile per call (a multi-row `VALUES`) says so by

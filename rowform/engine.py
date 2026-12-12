@@ -76,10 +76,7 @@ class Engine:
         self.observer = observer
         # Keyed by Core's compiled statement, so a shape goes when Core evicts it.
         self._plans: weakref.WeakKeyDictionary[Any, dict[Any, _Shape]] = weakref.WeakKeyDictionary()
-        sync = engine.sync_engine
-        event.listen(sync, "before_cursor_execute", self._before)
-        event.listen(sync, "after_cursor_execute", self._after)
-        event.listen(sync, "handle_error", self._error)
+        self._root = _hook(engine.sync_engine)
 
     @property
     def dialect(self) -> Any:
@@ -221,7 +218,11 @@ class Engine:
         result, run, statement = await self._execute(
             sa_conn, statement, params or None, stream=chunk
         )
-        shape = self._shape(statement, result)
+        try:
+            shape = self._shape(statement, result)
+        except BaseException:
+            await result.close()
+            raise
         total = 0
         try:
             async for part in _partitions(run, result, chunk):
@@ -424,7 +425,7 @@ class Engine:
         `yield_per` of a stream. Returns the statement that ran.
         """
         statement = _statement(query)
-        run = _Run(self)
+        run = _Run(self, _caller() if statement is query else None)
         token = _RUNNING.set(run)
         try:
             if stream:
@@ -435,13 +436,6 @@ class Engine:
                 result = await sa_conn.execute(statement, parameters)
         finally:
             _RUNNING.reset(token)
-        if _context(result).cache_hit is CacheStats.NO_CACHE_KEY and statement is query:
-            warnings.warn(
-                f"SQLAlchemy gave this statement no cache key, so it is compiled on "
-                f"every call: {run.statements[-1][0] if run.statements else statement}",
-                UncacheableStatementWarning,
-                stacklevel=_frames_to_caller(),
-            )
         return result, run, statement
 
     async def _fetch(self, sa_conn: AsyncConnection, statement: Any, params: Any) -> list[Any]:
@@ -464,29 +458,6 @@ class Engine:
             shape = per[models] = _Shape(statement, compiled, list(result.keys()))
         return shape
 
-    def _before(self, conn, cursor, statement, parameters, context, executemany) -> None:
-        run = _RUNNING.get()
-        if run is None or run.engine is not self:
-            return
-        run.statements.append([statement, 0.0])
-        run.start = perf_counter()
-
-    def _after(self, conn, cursor, statement, parameters, context, executemany) -> None:
-        run = _RUNNING.get()
-        if run is None or run.engine is not self:
-            return
-        run.statements[-1][1] = perf_counter() - run.start
-
-    def _error(self, context: Any) -> None:
-        run = _RUNNING.get()
-        if run is None or run.engine is not self:
-            return
-        if isinstance(context.original_exception, asyncio.CancelledError):
-            # Core invalidates the connection next; see `Driver.on_cancelled`.
-            dbapi_connection = context.connection.connection.dbapi_connection
-            execution = context.execution_context
-            self.driver.on_cancelled(dbapi_connection, execution and execution.cursor)
-
     def _observe(self, run: _Run, rows: int | None, result: Any) -> None:
         """Hand each statement Core sent to the observer: the driver's time, from
         Core's cursor events, and what Core's cache did. Rows are counted per
@@ -501,10 +472,59 @@ class Engine:
             observer(sql, seconds, rows, cache)
 
 
+def _hook(sync: Any) -> Any:
+    """Listen to Core's cursor events once per root engine and return the root.
+    Listeners are kept for the engine's lifetime, so one per `rf.Engine` would keep
+    every wrapper ever made alive; an `execution_options()` copy fires its root's
+    listeners (`_proxied`, SQLAlchemy-private). Each acts on the statement rowform
+    is running in this task, if it went through this root.
+    """
+    while (parent := getattr(sync, "_proxied", None)) is not None:
+        sync = parent
+    if getattr(sync, "_rowform_hooked", False):
+        return sync
+    sync._rowform_hooked = True
+    root = sync
+
+    def mine() -> _Run | None:
+        run = _RUNNING.get()
+        return run if run is not None and run.engine._root is root else None
+
+    @event.listens_for(root, "before_cursor_execute")
+    def _before(conn, cursor, statement, parameters, context, executemany) -> None:
+        if (run := mine()) is not None:
+            if run.caller is not None and context.cache_hit is CacheStats.NO_CACHE_KEY:
+                # Before the cursor runs it, so a warning made an error stops a write.
+                _warn_uncacheable(run.caller, statement)
+                run.caller = None
+            run.statements.append([statement, 0.0])
+            run.start = perf_counter()
+
+    @event.listens_for(root, "after_cursor_execute")
+    def _after(conn, cursor, statement, parameters, context, executemany) -> None:
+        if (run := mine()) is not None:
+            run.statements[-1][1] = perf_counter() - run.start
+
+    @event.listens_for(root, "handle_error")
+    def _error(context: Any) -> None:
+        run = mine()
+        if run is not None and isinstance(context.original_exception, asyncio.CancelledError):
+            # Core invalidates the connection next; see `Driver.on_cancelled`.
+            dbapi_connection = context.connection.connection.dbapi_connection
+            execution = context.execution_context
+            run.engine.driver.on_cancelled(dbapi_connection, execution and execution.cursor)
+
+    return root
+
+
 class _Shape:
     __slots__ = ("hydrate", "metadata", "plan")
 
     def __init__(self, statement: Any, compiled: Any, keys: list[str]):
+        if compiled.statement is not statement:
+            # Core cached this compile from another statement with the same key; the
+            # planner matches FROM objects by identity, so it needs this one's.
+            compiled = statement.compile(dialect=compiled.dialect)
         self.plan = plan(statement, compiled)
         self.hydrate = compile_hydrator(self.plan, len(keys))
         self.metadata = SimpleResultMetaData(keys_for(self.plan, keys))
@@ -518,11 +538,26 @@ def _context(result: Any) -> Any:
     return result.context
 
 
-def _frames_to_caller() -> int:
-    """The `stacklevel` that makes a warning name the line outside rowform that ran
-    the statement; the depth differs per entry point.
+def _caller() -> Any:
+    """The frame outside rowform that ran the statement; the depth differs per entry
+    point.
     """
-    frame, level = sys._getframe(1), 1
+    frame = sys._getframe(1)
     while frame.f_back is not None and frame.f_globals.get("__package__") == __package__:
-        frame, level = frame.f_back, level + 1
-    return level
+        frame = frame.f_back
+    return frame
+
+
+def _warn_uncacheable(caller: Any, sql: str) -> None:
+    """`warnings.warn` at `caller`'s line: Core's cursor events run in a greenlet,
+    whose stack does not reach it."""
+    globals_ = caller.f_globals
+    warnings.warn_explicit(
+        f"SQLAlchemy gave this statement no cache key, so it is compiled on every call: {sql}",
+        UncacheableStatementWarning,
+        caller.f_code.co_filename,
+        caller.f_lineno,
+        module=globals_.get("__name__"),
+        registry=globals_.setdefault("__warningregistry__", {}),
+        module_globals=globals_,
+    )

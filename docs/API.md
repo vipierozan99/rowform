@@ -319,8 +319,8 @@ async with Session() as session, session.begin():
 ```
 
 The connection must come from the engine `db` wraps, or an `execution_options()`
-copy of it (same pool, so it fires the events rowform listens on); any other is a
-`ConfigurationError`. For a session that binds tables to several engines, take the
+copy of it, whose events include the engine's; any other, one that only shares its
+pool included, is a `ConfigurationError`. For a session that binds tables to several engines, take the
 connection for this one: `session.connection(bind_arguments={"clause": table})`.
 
 **Compatibility track** — SQLAlchemy's `Result` over rowform's hydrated rows, so
@@ -384,7 +384,8 @@ All inherit `RowformError` and the builtin they replaced.
 ### `rf.UncacheableStatementWarning`
 
 A `UserWarning`, raised at the line that ran a statement SQLAlchemy gave no cache
-key: it is compiled, and its hydrator built, on every call. The usual causes are
+key, before the statement is sent: it is compiled, and its hydrator built, on every
+call. Made an error, it stops the statement, a write included. The usual causes are
 `inherit_cache = False` on a construct and a column type without `cache_ok = True`;
 SQLAlchemy itself stays silent once either is set to `False`. To fail a test suite
 on one:

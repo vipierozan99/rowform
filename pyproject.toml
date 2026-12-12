@@ -52,7 +52,8 @@ classifiers = [
 # `TypeEngine._cached_bind_processor` (COPY's values, pinned by
 # `tests/test_copy_in.py::TestItMatchesExecutemany`),
 # `OptionEngine._proxied` (sqlite's `BEGIN` listener, pinned by
-# `tests/test_transactions.py::TestSqliteEnginesThatShareAPool`),
+# `tests/test_transactions.py::TestSqliteEnginesThatShareAPool`, and the engine
+# check in `rf.Connection`, by `tests/test_bind.py::TestItRefusesAnotherEnginesConnection`),
 # `util.await_only` (interrupting a cancelled sqlite statement from Core's
 # `handle_error`, before Core invalidates the connection, pinned by
 # `tests/test_cancellation.py::TestTheLockGoesWithTheConnection`), and the asyncpg
