@@ -147,6 +147,8 @@ class TestConcurrentTransactions:
 
     async def test_neither_scope_sees_the_others_uncommitted_write(self, pg_engine):
         inserted = asyncio.Barrier(2)
+        # Neither commits until both have read, or a slow reader sees a committed row.
+        read = asyncio.Barrier(2)
 
         async def writer(author_id: int, name: str, other: str):
             async with pg_engine.begin() as conn:
@@ -155,6 +157,7 @@ class TestConcurrentTransactions:
                 )
                 await inserted.wait()
                 names = {a.name for a in await conn.fetch_all(sa.select(Author))}
+                await read.wait()
                 assert name in names, "a scope cannot see its own write"
                 assert other not in names, "a scope saw another transaction's uncommitted row"
 
