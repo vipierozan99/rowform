@@ -19,11 +19,11 @@ class DeclarationError(RowformError, TypeError):
 
 
 class ConfigurationError(RowformError, TypeError, ValueError):
-    """An engine, scope or statement was given an option it cannot honour."""
+    """An engine, connection or statement was given an option it cannot honour."""
 
 
 class UnsupportedError(RowformError, NotImplementedError):
-    """The backend has no way to express what was asked (COPY, pipeline, isolation)."""
+    """The backend has no way to express what was asked (COPY on sqlite)."""
 
 
 class StatementError(RowformError, ValueError):
@@ -36,12 +36,6 @@ class PlanError(RowformError, ValueError):
     """rowform cannot say what this statement's rows mean, or the driver's column count disagrees."""
 
 
-class CacheMismatchError(RowformError, RuntimeError):
-    """Under `Engine(verify_cache=True)`: a statement hit the cache, and the entry
-    is not what the statement compiles to on its own.
-    """
-
-
 class UncacheableStatementWarning(UserWarning):
     """SQLAlchemy gave this statement no cache key, so it is compiled, and its
     hydrator built, on every call. A warning and not an error because some
@@ -49,6 +43,3 @@ class UncacheableStatementWarning(UserWarning):
     the call to say so, or turn the rest into errors with a warnings filter.
     """
 
-
-class EngineStateError(RowformError, RuntimeError):
-    """`db.fetch_all()` inside `db.connect()`/`begin()`, where it would miss the scope's state."""

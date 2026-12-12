@@ -49,10 +49,8 @@ classifiers = [
 # `compiled.compile_state.froms` (the FROM list the planner reads instead of
 # `get_final_froms()`, which compiles again with no dialect, pinned by
 # `tests/test_planner.py::test_the_compiled_from_list_is_get_final_froms`),
-# `_generate_cache_key`, `CacheKey.bindparams`, `compiled._result_columns` and
-# `construct_params(_check=False)` (`verify_cache`, pinned by `tests/test_cache_verification.py`),
 # `TypeEngine._cached_bind_processor` (COPY's values, pinned by
-# `tests/test_copy_in.py::TestItMatchesExecuteMany`),
+# `tests/test_copy_in.py::TestItMatchesExecutemany`),
 # `OptionEngine._proxied` (sqlite's `BEGIN` listener, pinned by
 # `tests/test_transactions.py::TestSqliteEnginesThatShareAPool`),
 # `util.await_only` (interrupting a cancelled sqlite statement from Core's

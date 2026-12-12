@@ -18,6 +18,9 @@ from conftest import (
     AUTHORS,
     Author,
     Wide,
+    begin,
+    bound,
+    connect,
     engine_at,
     pg_url,
     pgbouncer_config,
@@ -69,7 +72,7 @@ class TestReads:
     async def test_the_same_read_in_a_scope(self, db):
         expected = await core_rows(db, AUTHORS_ABOVE, lo=1)
         for _ in range(REPEATS):
-            async with db.connect() as conn:
+            async with connect(db) as conn:
                 assert as_rows(await conn.fetch_all(AUTHORS_ABOVE, lo=1), Author) == expected
 
     async def test_execute_of_a_select(self, db):
@@ -112,13 +115,13 @@ class TestWrites:
             await db.execute(insert, row)
             assert await db.fetch_one(sa.select(Author.name).where(Author.id == row["id"])) == "pooled"
 
-    async def test_execute_many(self, db):
+    async def test_an_executemany(self, db):
         insert = sa.insert(Author.__table__)
         async with db.sa_engine.begin() as conn:
             await conn.execute(insert, new_authors())
         for _ in range(REPEATS):
             rows = new_authors()
-            await db.execute_many(insert, rows)
+            await db.execute(insert, rows)
             ids = [r["id"] for r in rows]
             assert len(await db.fetch_all(sa.select(Author.id).where(Author.id.in_(ids)))) == 3
 
@@ -134,7 +137,7 @@ class TestWrites:
         insert = sa.insert(Author.__table__)
         for _ in range(REPEATS):
             row = new_authors(1)[0]
-            async with db.begin() as conn:
+            async with begin(db) as conn:
                 await conn.execute(insert, row)
                 assert await conn.fetch_one(
                     sa.select(Author.name).where(Author.id == row["id"])
@@ -176,7 +179,7 @@ class TestASecondWorkerProcess:
             await fresh_worker()
             assert len([a async for a in db.fetch_iter(AUTHORS_ABOVE, lo=0)]) >= 4
             await fresh_worker()
-            async with AsyncSession(db.sa_engine) as session, db.connect(bind=session) as conn:
+            async with AsyncSession(db.sa_engine) as session, bound(db, session) as conn:
                 assert len(await conn.fetch_all(AUTHORS_ABOVE, lo=0)) >= 4
 
 
@@ -210,10 +213,10 @@ class TestSQLAlchemysOwnSettings:
 
     async def test_scopes_streams_and_sessions(self, db):
         for _ in range(REPEATS):
-            async with db.begin() as conn:
+            async with begin(db) as conn:
                 assert len(await conn.fetch_all(AUTHORS_ABOVE, lo=0)) >= 4
             assert len([a async for a in db.fetch_iter(AUTHORS_ABOVE, lo=0)]) >= 4
-            async with AsyncSession(db.sa_engine) as session, db.connect(bind=session) as conn:
+            async with AsyncSession(db.sa_engine) as session, bound(db, session) as conn:
                 assert len(await conn.fetch_all(AUTHORS_ABOVE, lo=0)) >= 4
 
 
@@ -225,7 +228,7 @@ class TestBoundToASession:
             async with AsyncSession(db.sa_engine) as session:
                 await session.execute(insert, row)
                 core = (await session.execute(AUTHORS_ABOVE, {"lo": 0})).all()
-                async with db.connect(bind=session) as conn:
+                async with bound(db, session) as conn:
                     ours = await conn.fetch_all(AUTHORS_ABOVE, lo=0)
                     again = await conn.fetch_all(AUTHORS_ABOVE, lo=0)
                 assert as_rows(ours, Author) == as_rows(again, Author) == [tuple(r) for r in core]

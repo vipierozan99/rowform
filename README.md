@@ -23,7 +23,7 @@ users = await db.fetch_all(sa.select(User).where(User.name.like("a%")))   # list
 ```
 
 `User` is one declaration doing three jobs: `User.__table__` is a real `sa.Table`
-(for `create_all()`, `Inspector`, Alembic); `sa.select(User)` and `User.id > 100` are
+(for `metadata.create_all()`, `Inspector`, Alembic); `sa.select(User)` and `User.id > 100` are
 real Core expressions; `user.id` is an `int` on a plain dataclass. SQLAlchemy Core
 compiles and executes every statement, and SQLAlchemy's engine owns the pool and
 the transactions. rowform takes the rows Core decoded and fills dataclasses with a
@@ -54,8 +54,8 @@ can run inside a transaction you already have — an `AsyncConnection` or an
 async with Session() as session, session.begin():
     session.add(AuditRow(...))
     await session.flush()                            # rowform will not flush for you
-    async with db.connect(bind=session) as conn:
-        users = await conn.fetch_all(sa.select(User))
+    conn = rf.Connection(db, await session.connection())
+    users = await conn.fetch_all(sa.select(User))
 ```
 
 **Values are SQLAlchemy's.** Core runs every statement and decodes every row, so a
@@ -89,43 +89,44 @@ upstream `IteratorResult`, so `.scalars()`, `.mappings()`, `.partitions()`,
 `row.name` and `NoResultFound` are the real implementations. That is what lets
 existing code move over a query at a time.
 
-## Scopes
+## Transactions
+
+rowform has no transaction API of its own: open the `AsyncConnection` with
+SQLAlchemy and read through it.
 
 ```python
 users = await db.fetch_all(stmt)          # one-shot: a pooled connection, one statement
 
-async with db.begin() as conn:            # begin-once: commit on exit, rollback on error
+async with db.sa_engine.begin() as sa_conn:   # SQLAlchemy's transaction
+    conn = rf.Connection(db, sa_conn)
     await conn.execute(sa.update(Account).where(...))
     rows = await conn.fetch_all(sa.select(Account))
-    async with conn.begin_nested():       # a savepoint
+    async with sa_conn.begin_nested():        # a savepoint
         ...
-
-async with db.connect() as conn:          # commit-as-you-go, like AsyncConnection
-    await conn.execute(sa.insert(User).values(name="ada"))
-    await conn.commit()
 ```
 
-A one-shot `fetch_all`/`fetch_one` on a `SELECT` runs in a transaction as Core runs
-one, except on sqlite, where rowform sends no `BEGIN` before it: one statement, one
-snapshot. A read that needs a transaction or an isolation level belongs in a scope.
-Calling `db.fetch_*` *inside* a scope raises rather than silently reading from
-another connection.
+`rf.Connection` takes a connection from the engine `db` wraps, or from an
+`execution_options()` copy of it, and refuses any other. A one-shot
+`fetch_all`/`fetch_one` on a `SELECT` runs in a transaction as Core runs one,
+except on sqlite, where rowform sends no `BEGIN` before it: one statement, one
+snapshot. A read that needs a transaction or an isolation level goes through a
+connection.
 
-The `BEGIN`, `COMMIT` and `SAVEPOINT` are SQLAlchemy's. On aiosqlite, wrapping an
-engine registers SQLAlchemy's documented pysqlite recipe on it (`isolation_level=None`
-plus an explicit `BEGIN`), without which savepoints land outside their transaction;
-this applies to every user of that engine.
+On aiosqlite, wrapping an engine registers SQLAlchemy's documented pysqlite recipe
+on it (`isolation_level=None` plus an explicit `BEGIN`), without which savepoints
+land outside their transaction; this applies to every user of that engine.
 
 ## Writing and schema
 
 ```python
 await db.execute(sa.insert(User).values(name="ada"))
-await db.execute_many(sa.insert(User), [{...}, {...}])
+await db.execute(sa.insert(User), [{...}, {...}])          # executemany, as in Core
 rows = await db.fetch_all(sa.insert(User).values(name="ada").returning(User))
 await db.copy_in(User.__table__, rows)          # postgres COPY
-
-await db.create_all(Base.metadata)              # bootstrap; Alembic: target_metadata = Base.metadata
 ```
+
+Schema is SQLAlchemy's: `Base.metadata.create_all` through `conn.run_sync`, or
+Alembic with `target_metadata = Base.metadata`.
 
 Driver errors are SQLAlchemy's: a unique violation raises `sa.exc.IntegrityError`, with
 the driver's exception as `.orig`.
@@ -177,7 +178,7 @@ recipe, the gates and the lessons are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md
 
 ## Documentation
 
-- [docs/GUIDE.md](docs/GUIDE.md) — recipes: FastAPI, pagination, streaming, `bind=`, Alembic and live migrations, pgbouncer, testing
+- [docs/GUIDE.md](docs/GUIDE.md) — recipes: FastAPI, pagination, streaming, sessions, Alembic and live migrations, pgbouncer, testing
 - [docs/API.md](docs/API.md) — every public name and what it returns
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — the numbers, how they are taken, what went wrong before
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, engine_at, pg_url, seeded
+from conftest import Author, begin, engine_at, pg_url, seeded
 from sqlalchemy.ext.asyncio import create_async_engine
 
 #: A table of its own, so a type change leaves the shared fixtures alone.
@@ -65,9 +65,9 @@ class TestAfterTheSchemaChanged:
         await migrate()
         if pg_driver == "asyncpg":
             with pytest.raises(sa.exc.NotSupportedError):
-                async with db.begin() as conn:
+                async with begin(db) as conn:
                     await conn.fetch_all(READ)
-        async with db.begin() as conn:
+        async with begin(db) as conn:
             assert await conn.fetch_all(READ) == [(1, 10)]
 
 

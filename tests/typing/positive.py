@@ -11,7 +11,6 @@ be, erases every field type to `Any` and each `assert_type` below would fail.
 
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import decimal
 import uuid
@@ -99,8 +98,6 @@ assert_type(sa.select(recent), sa.Select[Author])
 
 # --- prepare() and fetch_all() preserve them -------------------------------
 engine = rf.Engine(create_async_engine("sqlite+aiosqlite:///app.db"))
-assert_type(engine.around, rf.Around | None)
-engine.around = lambda sql: contextlib.nullcontext()
 
 assert_type(engine.prepare(sa.select(Author)), rf.CoreQuery[Author])
 assert_type(engine.prepare(sa.select(Author.name)), rf.CoreQuery[str])
@@ -218,15 +215,12 @@ async def streams() -> None:
 
 
 async def scopes() -> None:
-    async with engine.begin() as conn:
-        assert_type(conn.in_transaction(), bool)
-        assert_type(rf.active_connection(), "rf.Connection | None")
+    # Reads on a Core connection are typed exactly as the engine's — the hot track
+    # is the same track wherever it is reached from, and half of why it exists is
+    # that the row type survives.
+    async with engine.sa_engine.begin() as sa_conn:
+        conn = rf.Connection(engine, sa_conn)
         assert_type(await conn.fetch_all(sa.select(Author)), list[Author])
-
-    # A scope's reads are typed exactly as the engine's — the hot track is the
-    # same track wherever it is reached from, and half of why it exists is that
-    # the row type survives.
-    async with engine.connect() as conn:
         assert_type(await conn.fetch_all(sa.select(Author, Book)), list[tuple[Author, Book]])
         assert_type(await conn.fetch_one(sa.select(Author)), "Author | None")
         assert_type(await conn.fetch_one(sa.select(Author, Book)), "tuple[Author, Book] | None")
@@ -247,13 +241,12 @@ async def scopes() -> None:
         assert_type(await conn.scalars(sa.select(Author)), sa.ScalarResult[Any])
         assert_type(await conn.stream(sa.select(Author)), AsyncResult[Any])
         assert_type(await conn.stream_scalars(sa.select(Author)), AsyncScalarResult[Any])
-        assert_type(await conn.exec_driver_sql("select 1"), sa.Result[Any])
 
-    # A read on a connection an existing application already holds — the adoption
-    # path, so it has to type as any other scope does.
+    # A read in a session's transaction — the adoption path, so it has to type as
+    # any other connection does.
     session = async_sessionmaker(engine.sa_engine)()
-    async with engine.connect(bind=session) as conn:
-        assert_type(await conn.fetch_all(sa.select(Author)), list[Author])
+    in_session = rf.Connection(engine, await session.connection())
+    assert_type(await in_session.fetch_all(sa.select(Author)), list[Author])
 
 
 # --- schema surface --------------------------------------------------------
@@ -307,12 +300,9 @@ async def wide() -> None:
     # A write's result is the driver's own answer — an int on sqlite and
     # psycopg, a status string on asyncpg — so it is not normalised.
     assert_type(await engine.execute(sa.insert(Author.__table__)), Any)
-    assert_type(await engine.execute_many(sa.insert(Author.__table__), [{"id": 1}]), Any)
     assert_type(await engine.scalar(sa.select(sa.func.count())), Any)
     assert_type(await engine.scalars(sa.select(Author)), Any)
 
-    # These two are not Any, and the difference is the point: `copy_in` counts
-    # rows itself rather than relaying a driver report, and DDL returns nothing.
+    # Not Any, and the difference is the point: `copy_in` counts rows itself
+    # rather than relaying a driver report.
     assert_type(await engine.copy_in(Author.__table__, [{"id": 1}]), int)
-    assert_type(await engine.create_all(Base.metadata), None)
-    assert_type(await engine.drop_all(Base.metadata), None)

@@ -37,23 +37,26 @@ Instances are plain dataclasses; `frozen=True`, `kw_only=True`, `slots=True`
 pass through. Caveat: a slotted dataclass falls off orjson's fast path and
 serializes about 2x slower — leave `slots` off for JSON endpoints.
 
-## One-shot or scope
+## One-shot or transaction
 
 A one-shot runs one statement on a pooled connection, in a transaction of its own
-as Core runs one (on sqlite with no `BEGIN` at all); a scope holds one connection,
-and `begin()` wraps it in a transaction. One-shot when one statement is the whole job; scope when two
-statements must agree.
+as Core runs one (on sqlite with no `BEGIN` at all). When two statements must
+agree, open the transaction with SQLAlchemy and read through it with
+`rf.Connection`; rowform has no transaction API of its own.
 
 ```python
 users = await db.fetch_all(sa.select(User).limit(100))      # one-shot
 
-async with db.begin(isolation_level="REPEATABLE READ") as conn:  # postgres: one snapshot
-    users = await conn.fetch_all(sa.select(User))
-    posts = await conn.fetch_all(sa.select(Post))             # same snapshot
+async with db.sa_engine.connect() as sa_conn:
+    await sa_conn.execution_options(isolation_level="REPEATABLE READ")  # postgres: one snapshot
+    async with sa_conn.begin():
+        conn = rf.Connection(db, sa_conn)
+        users = await conn.fetch_all(sa.select(User))
+        posts = await conn.fetch_all(sa.select(Post))         # same snapshot
 ```
 
-Caveat: inside a scope call `conn.*`; `db.*` raises there, and so does a task
-spawned with `asyncio.create_task` inside the block.
+Caveat: `db.*` inside that block runs on another pooled connection, outside the
+transaction.
 
 ## Reading
 
@@ -71,9 +74,8 @@ await db.fetch_one(sa.select(sa.func.count()).select_from(User))  # int | None
 The other way to read is SQLAlchemy's own `Result`, for code being ported:
 
 ```python
-async with db.connect() as conn:
-    users = (await conn.execute(sa.select(User))).scalars().all()   # list[User]
-    rows = (await conn.execute(sa.select(User.name, User.id))).all() # list[Row]
+users = (await db.execute(sa.select(User))).scalars().all()   # list[User]
+rows = (await db.execute(sa.select(User.name, User.id))).all() # list[Row]
 ```
 
 ## Inside an existing AsyncSession
@@ -85,33 +87,30 @@ with it — one query at a time is the migration unit.
 async with Session() as session, session.begin():
     session.add(AuditRow(...))
     await session.flush()                             # rowform will not
-    async with db.connect(bind=session) as conn:
-        hot = await conn.fetch_all(sa.select(User))
+    conn = rf.Connection(db, await session.connection())
+    hot = await conn.fetch_all(sa.select(User))
 ```
 
 Caveat: an unflushed `add()` is not in the database, and rowform never triggers
 autoflush.
 
-A session that routes tables to several engines (`binds=`) works the same way:
-wrap each engine once, and each `rf.Engine` joins the session on its own
-engine's connection.
+A session that routes tables to several engines (`binds=`) has a connection per
+engine: take this engine's with
+`await session.connection(bind_arguments={"clause": User.__table__})`. A
+connection from an engine `db` does not wrap is a `ConfigurationError`.
 
 ## Tracing
 
-`around=` wraps each statement Core sends for rowform, which is where a span belongs:
+Core sends every statement, so SQLAlchemy's own instrumentation sees rowform's:
 
 ```python
-from opentelemetry import trace
+from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 
-tracer = trace.get_tracer("rowform")
-
-db = rf.Engine(sa_engine, around=lambda sql: tracer.start_as_current_span(
-    "db.query", attributes={"db.statement": sql}
-))
+SQLAlchemyInstrumentor().instrument(engine=sa_engine.sync_engine)
 ```
 
-A streamed read is one statement and one span, closed before the first row reaches
-the consumer, so the consumer's own spans never nest inside a database span.
+A `copy_in` runs on the driver connection, out of Core's sight; `db.observer`
+reports it.
 
 ## FastAPI
 
@@ -218,12 +217,13 @@ class ActiveUser(Base):
     id: Mapped[int]
     name: Mapped[str]
 
-await db.create_all(Base.metadata)      # tables, then views
+async with db.sa_engine.begin() as conn:
+    await conn.run_sync(Base.metadata.create_all)   # tables, then views
 rows = await db.fetch_all(sa.select(ActiveUser))    # list[ActiveUser]
 ```
 
 In a migration, emit the same DDL: `op.execute(rf.CreateView(ActiveUser.__table__))`
-and `op.execute(rf.DropView(ActiveUser.__table__))`. Caveat: `drop_all` drops views
+and `op.execute(rf.DropView(ActiveUser.__table__))`. Caveat: `metadata.drop_all()` drops views
 without `CASCADE`, so a database object rowform does not know about that depends on
 one makes the drop fail rather than vanish.
 
@@ -234,14 +234,15 @@ The model stands in for its table; `execute()` returns SQLAlchemy's `Result`.
 ```python
 await db.execute(sa.insert(User).values(name="ada"))
 await db.execute(sa.update(User).where(User.id == 1).values(hits=User.hits + 1))
-await db.execute_many(sa.insert(User), [{"name": "a"}, {"name": "b"}])
+await db.execute(sa.insert(User), [{"name": "a"}, {"name": "b"}])   # executemany
 created = await db.fetch_all(sa.insert(User).values(name="ada").returning(User))
 
 await db.copy_in(User.__table__, rows)              # postgres COPY; rows: list[dict]
 
-async with db.begin() as conn:
+async with db.sa_engine.begin() as sa_conn:
+    conn = rf.Connection(db, sa_conn)
     await conn.execute(sa.update(Account).where(...).values(...))
-    async with conn.begin_nested():                 # a savepoint
+    async with sa_conn.begin_nested():              # a savepoint
         await conn.execute(...)
 ```
 
@@ -354,8 +355,9 @@ async def db(tmp_path):
     sa_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 't.sqlite3'}")
     db = rf.Engine(sa_engine)
     try:
-        await db.drop_all(Base.metadata)
-        await db.create_all(Base.metadata)
+        async with sa_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
         yield db
     finally:
         await sa_engine.dispose()

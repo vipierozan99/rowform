@@ -34,9 +34,11 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Tag, seed, sqlite_db
+from conftest import Author, Tag, begin, seed, sqlite_db
 from sqlalchemy import event
 from sqlalchemy.util import await_only
+
+import rowform as rf
 
 # A statement that is still running a quarter of a second in. sqlite has no
 # sleep, so a recursive CTE counts instead; `.columns()` makes it something the
@@ -125,7 +127,7 @@ class TestThePoolSurvives:
 
     async def test_a_cancellation_inside_a_transaction(self, engine, names):
         async def in_transaction():
-            async with engine.begin() as conn:
+            async with begin(engine) as conn:
                 await conn.fetch_one(slow_for(engine))
 
         await cancel_after(in_transaction)
@@ -136,18 +138,18 @@ class TestThePoolSurvives:
         interrupted where the cancellation lands, not by a rowform scope."""
 
         async def in_savepoint():
-            async with engine.begin() as conn, conn.begin_nested():
+            async with begin(engine) as conn, conn.sa_connection.begin_nested():
                 await conn.fetch_one(slow_for(engine))
 
         await cancel_after(in_savepoint)
         await assert_usable(engine, names)
 
     async def test_a_cancellation_inside_sqlalchemys_own_transaction(self, engine, names):
-        async def bound():
-            async with engine.sa_engine.begin() as their, engine.connect(bind=their) as conn:
-                await conn.fetch_one(slow_for(engine))
+        async def on_theirs():
+            async with engine.sa_engine.begin() as their:
+                await rf.Connection(engine, their).fetch_one(slow_for(engine))
 
-        await cancel_after(bound)
+        await cancel_after(on_theirs)
         await assert_usable(engine, names)
 
     async def test_repeated_cancellations_do_not_drain_a_small_pool(self, sqlite_path):
@@ -207,14 +209,10 @@ class TestEverySqliteCallIsInterrupted:
 
         await self._cancelled(sqlite_engine, _savepoint, run)
 
-    async def test_a_driver_sql_read_in_a_savepoint(self, sqlite_engine):
-        read = f"SELECT {SLOW_COUNT}"
-        await self._cancelled(sqlite_engine, _savepoint, lambda conn: conn.exec_driver_sql(read))
-
     async def test_a_write_in_a_transaction(self, sqlite_engine):
         insert = sa.text(f"INSERT INTO t_tags (id, book_id, label) SELECT :id, 10, {SLOW_COUNT}")
         await self._cancelled(
-            sqlite_engine, lambda e: e.begin(), lambda conn: conn.execute(insert, {"id": 900})
+            sqlite_engine, begin, lambda conn: conn.execute(insert, {"id": 900})
         )
         assert await sqlite_engine.fetch_all(sa.select(Tag.id).where(Tag.id == 900)) == []
 
@@ -250,7 +248,7 @@ class TestTheLockGoesWithTheConnection:
 
 @asynccontextmanager
 async def _savepoint(engine):
-    async with engine.begin() as conn, conn.begin_nested():
+    async with begin(engine) as conn, conn.sa_connection.begin_nested():
         yield conn
 
 

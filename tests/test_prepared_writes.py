@@ -14,7 +14,7 @@ from functools import partial
 
 import pytest
 import sqlalchemy as sa
-from conftest import engine_at, pg_url, sqlite_url
+from conftest import connect, create_all, drop_all, engine_at, pg_url, sqlite_url
 
 SERIAL = sa.Table(
     "t_prepared_serial",
@@ -77,15 +77,15 @@ def url(request) -> str:
 async def db(url):
     async with engine_at(url) as db:
         for table in TABLES:
-            await db.drop_all(table.metadata)
-            await db.create_all(table.metadata)
+            await drop_all(db, table.metadata)
+            await create_all(db, table.metadata)
         # Keys 1 and 2, for the UPDATE.
         await db.execute(sa.insert(SERIAL), [{"name": "p"}, {"name": "q"}])
         # prepare() compiles for what the engine has learned about the server.
         await db.fetch_all(sa.select(sa.literal(1)))
         yield db
         for table in TABLES:
-            await db.drop_all(table.metadata)
+            await drop_all(db, table.metadata)
 
 
 async def _core(db, statement, parameters):
@@ -132,20 +132,6 @@ class TestTheSqlIsCores:
             _, sent = await _ours(db, partial(db.execute, query, parameters))
             assert sent == expected
 
-    async def test_through_execute_many(self, db, name, first):
-        statement, one, many = STATEMENTS[name]
-        query = db.prepare(statement)
-        runs = [partial(db.execute, query, one), partial(db.execute_many, query, many)]
-        expectations = [one, many]
-        if first == "many":
-            runs.reverse()
-            expectations.reverse()
-        for run, parameters in zip(runs, expectations, strict=True):
-            _, expected = await _core(db, statement, parameters)
-            _, sent = await _ours(db, run)
-            assert sent == expected
-
-
 @pytest.mark.parametrize("name", STATEMENTS)
 class TestAListOfOneSet:
     async def test_is_a_single_execute(self, db, name):
@@ -167,7 +153,7 @@ class TestTheRowsAreWritten:
         query = db.prepare(sa.insert(SERIAL))
         await db.execute(query, ONE)
         await db.execute(query, MANY)
-        await db.execute_many(query, [{"name": "d", "size": 1}, {"name": "e", "size": 2}])
+        await db.execute(query, [{"name": "d", "size": 1}, {"name": "e", "size": 2}])
         assert (await db.execute(_rows(SERIAL))).all()[2:] == [
             (3, "a", "new", 7),
             (4, "b", "new", 7),
@@ -192,7 +178,7 @@ class TestTheRowsAreWritten:
         """sqlite's driver refuses an executemany of a statement that returns rows."""
         query = db.prepare(sa.insert(COMPUTED).values(name=sa.bindparam("name")))
         await db.execute(query, MANY)
-        await db.execute_many(query, MANY)
+        await db.execute(query, MANY)
         assert await db.fetch_all(sa.select(COMPUTED.c.id).order_by(COMPUTED.c.id)) == [1, 2, 3, 4]
 
 
@@ -211,9 +197,9 @@ class TestAnExplicitReturning:
         expected = await _core(db, statement, MANY)
 
         async def run():
-            async with db.connect() as conn:
+            async with connect(db) as conn:
                 rows = [tuple(row) for row in await conn.execute(db.prepare(statement), MANY)]
-                await conn.rollback()
+                await conn.sa_connection.rollback()
             return rows
 
         assert await _ours(db, run) == expected

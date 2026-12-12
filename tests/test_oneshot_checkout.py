@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import AUTHORS, Author, engine_at, pg_url, seed, sqlite_url
+from conftest import AUTHORS, Author, begin, engine_at, pg_url, seed, sqlite_url
 from sqlalchemy import event
 
 import rowform as rf
@@ -57,7 +57,7 @@ class TestAOneShotSelect:
             sa.insert(Author).values(id=99, name="zed", active=True).returning(Author)
         )
         assert (await engine.execute(BY_NAME)).scalars().first().name == NAMES[0]
-        async with engine.begin() as conn:
+        async with begin(engine) as conn:
             await conn.fetch_all(BY_NAME)
         assert seen == [False] * 4
 
@@ -116,7 +116,7 @@ async def _read(db: rf.Engine, path: str) -> list[str]:
         return [r.name for r in await db.fetch_all(BY_NAME)]
     if path == "fetch_iter":
         return [r.name async for r in db.fetch_iter(BY_NAME)]
-    async with db.begin() as conn:
+    async with begin(db) as conn:
         return [r.name for r in await conn.fetch_all(BY_NAME)]
 
 
@@ -130,8 +130,8 @@ class TestADeadConnectionIsRetired:
             url, poolclass=sa.pool.AsyncAdaptedQueuePool, pool_size=1, max_overflow=0
         ) as db:
             await seed(db)
-            async with db.acquire() as victim:
-                pass
+            async with db.sa_engine.connect() as conn:
+                victim = (await conn.get_raw_connection()).driver_connection
             await _kill(db, victim)
             invalidated: list[object] = []
             event.listen(db.sa_engine.sync_engine.pool, "invalidate", lambda *a: invalidated.append(a))

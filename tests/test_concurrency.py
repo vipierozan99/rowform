@@ -2,9 +2,8 @@
 
 Nothing else in the suite starts a second task, so every property here was
 unasserted: the whole suite could pass on a library whose statement cache
-compiled twice under load, whose scope registration leaked from one request into
-the next, or whose failures kept their checkout. Those are the three failure modes
-that only appear concurrently, and each has its class below.
+compiled twice under load or whose failures kept their checkout. Those failure
+modes only appear concurrently, and each has its class below.
 
 Two things are deliberately *not* tested on sqlite. Concurrent writers, because a
 file database serialises them and a lock timeout would read as a rowform bug; and
@@ -19,9 +18,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import AUTHORS, Author, Book, sqlite_db
-
-import rowform as rf
+from conftest import AUTHORS, Author, Book, begin, sqlite_db
 
 NAMES = [a["name"] for a in AUTHORS]
 BY_ID = sa.select(Author).order_by(Author.id)
@@ -80,68 +77,6 @@ class TestManyReadsAtOnce:
             assert db.cached_statements == 2
 
 
-class TestScopesAreTaskLocal:
-    async def test_a_sibling_task_neither_sees_the_scope_nor_is_refused_by_it(self, engine):
-        """`_ACTIVE` is a `ContextVar`, so a scope belongs to the task that opened
-        it. If it were engine state instead, one request holding a transaction
-        would make every other request's one-shot raise `EngineStateError` — the
-        guard turning into a global lock on the API it protects.
-        """
-        opened, release = asyncio.Event(), asyncio.Event()
-
-        async def holder():
-            async with engine.begin() as conn:
-                assert rf.active_connection() is conn
-                opened.set()
-                await release.wait()
-
-        task = asyncio.create_task(holder())
-        try:
-            await opened.wait()
-            assert rf.active_connection() is None
-            rows = await engine.fetch_all(BY_ID)
-            assert [a.name for a in rows] == NAMES
-        finally:
-            release.set()
-            await task
-
-    async def test_a_task_started_inside_a_scope_inherits_it(self, engine):
-        """The other half of the same semantics, and the half that has to refuse:
-        a task created inside a scope gets a copy of the context, so it sees the
-        scope — and a one-shot there really would take a second connection and
-        miss the transaction's writes. Refusing is right; it is written down here
-        because it follows from asyncio's context copy rather than from any code
-        in this library.
-        """
-        async with engine.begin() as conn:
-
-            async def child():
-                assert rf.active_connection() is conn
-                with pytest.raises(rf.EngineStateError, match="different pooled connection"):
-                    await engine.fetch_all(BY_ID)
-                return await conn.fetch_all(BY_ID)
-
-            rows = await asyncio.create_task(child())
-            assert [a.name for a in rows] == NAMES
-
-    async def test_scopes_in_parallel_tasks_are_separate_connections(self, engine):
-        """Two scopes at once get two connections, and each one's
-        `active_connection()` is its own."""
-        seen: list[Any] = []
-        both_in = asyncio.Barrier(2)
-
-        async def scope():
-            async with engine.begin() as conn:
-                await both_in.wait()
-                seen.append(rf.active_connection())
-                assert rf.active_connection() is conn
-                return conn.connection
-
-        first, second = await asyncio.gather(scope(), scope())
-        assert first is not second
-        assert seen[0] is not seen[1]
-
-
 class TestConcurrentTransactions:
     """postgres only — see the module docstring."""
 
@@ -151,7 +86,7 @@ class TestConcurrentTransactions:
         read = asyncio.Barrier(2)
 
         async def writer(author_id: int, name: str, other: str):
-            async with pg_engine.begin() as conn:
+            async with begin(pg_engine) as conn:
                 await conn.execute(
                     sa.insert(Author.__table__).values(id=author_id, name=name, active=True)
                 )
@@ -171,7 +106,7 @@ class TestConcurrentTransactions:
         wrote = asyncio.Barrier(2)
 
         async def commits():
-            async with pg_engine.begin() as conn:
+            async with begin(pg_engine) as conn:
                 await conn.execute(
                     sa.insert(Author.__table__).values(id=93, name="keeper", active=True)
                 )
@@ -179,7 +114,7 @@ class TestConcurrentTransactions:
 
         async def rolls_back():
             with pytest.raises(RuntimeError):
-                async with pg_engine.begin() as conn:
+                async with begin(pg_engine) as conn:
                     await conn.execute(
                         sa.insert(Author.__table__).values(id=94, name="goner", active=True)
                     )
@@ -217,7 +152,7 @@ class TestEveryCheckoutComesBack:
     async def test_after_scopes_that_roll_back(self, engine):
         async def failing_scope():
             with pytest.raises(RuntimeError):
-                async with engine.begin() as conn:
+                async with begin(engine) as conn:
                     await conn.fetch_all(BY_ID)
                     raise RuntimeError("out")
 

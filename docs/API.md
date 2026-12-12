@@ -8,7 +8,7 @@ Everything in `rf.__all__`. `rf` is `import rowform as rf` throughout.
 ### `rf.Base`
 
 Subclass it to make your own base, which carries the `MetaData` that
-`create_all()` and Alembic point at. A subclass **with** `__tablename__` builds an
+`metadata.create_all()` and Alembic point at. A subclass **with** `__tablename__` builds an
 `sa.Table` and a dataclass; one **without** is a mixin whose `Mapped[]` fields
 become columns on everything below it, inherited-first. Class keywords
 (`frozen=`, `kw_only=`, `slots=`) reach `dataclasses.dataclass`. A row read from the
@@ -94,9 +94,9 @@ selectable was declared for.
 Declares view `name` as `select` on `metadata` and returns it as an `rf.View`, a
 `sa.Table` subclass (SQLAlchemy reflects views as tables too) whose columns are the
 select's, under the same keys. It is kept out of `metadata.tables`, so
-`create_all()` never creates it as a table and Alembic autogenerate neither adds
-nor removes it. `create_all(metadata)` creates the views after the tables, in
-declaration order, skipping any that exist; `drop_all(metadata)` drops them first,
+`metadata.create_all()` never creates it as a table and Alembic autogenerate neither adds
+nor removes it. `metadata.create_all()` creates the views after the tables, in
+declaration order, skipping any that exist; `metadata.drop_all()` drops them first,
 in reverse, without `CASCADE`. A name is declared once per `MetaData`
 (`DeclarationError`). Being a `Table`, statements over it are cached, and
 `__table__ = rf.view(...)` type-checks as one.
@@ -115,7 +115,7 @@ literals inlined; `DROP VIEW IF EXISTS`, no `CASCADE`.
 
 ```python
 class Engine:
-    def __init__(self, engine: AsyncEngine, *, observer: Observer | None = None, around: Around | None = None, verify_cache: bool = False): ...
+    def __init__(self, engine: AsyncEngine, *, observer: Observer | None = None): ...
 ```
 
 Wraps a SQLAlchemy `AsyncEngine` — never opens, pools or disposes one. Every
@@ -132,27 +132,17 @@ changes transaction behaviour for every user of that `AsyncEngine`, not only
 rowform. Given an `engine.execution_options(...)` clone, the listeners go on
 the engine it was cloned from, which shares its pool. On every engine, wrapping
 also listens to Core's `before_cursor_execute`, `after_cursor_execute` and
-`handle_error`, for the observer, `around` and cancellation; they act only on
-rowform's own statements.
+`handle_error`, for the observer and cancellation; they act only on rowform's own
+statements.
 
 Attributes: `sa_engine`, `dialect` (the engine's own, `initialize()`d), `driver`,
-`observer` and `around` (both reassignable), `cached_statements` (the statement
-shapes planned: one per compiled statement in Core's cache, held weakly, so Core's
+`observer` (reassignable), `cached_statements` (the statement shapes planned: one
+per compiled statement in Core's cache, held weakly, so Core's
 `query_cache_size` bounds them).
 
-`verify_cache=True` is for a test suite. SQLAlchemy's cache key is structural, and
-a statement that hits the cache runs the first statement's SQL and decodes rows
-with the first statement's types. A construct with `inherit_cache = True`, or a
-type with `cache_ok = True`, that keeps state outside the key therefore gets
-another statement's behaviour, silently. With this on, every hit of a shape this
-engine has planned is compared with a fresh compile of the statement that hit —
-SQL, literal values, the state of each bind and result type, the row shape — and a
-difference raises `CacheMismatchError` naming it. It costs one compile per
-statement, so leave it off in a service.
-
-It compares all of a type's attributes, so two types that differ only in state
-that cannot matter are reported too, and state held inside a SQLAlchemy object
-(an expression stored on a type) is not compared.
+There is no `connect()` or `begin()`: open the `AsyncConnection` with SQLAlchemy
+and read through it with [`rf.Connection`](#rfconnection). Schema DDL is
+SQLAlchemy's too (`conn.run_sync(metadata.create_all)`, or Alembic).
 
 ### One-shot reads
 
@@ -171,8 +161,8 @@ runs one, ended by the pool's rollback on return. On sqlite it **runs outside a
 transaction**: it checks out from `sa_engine.execution_options(**driver.autocommit)`,
 the same engine and pool, where rowform's `BEGIN` listener sends no `BEGIN` (not
 SQLAlchemy's `AUTOCOMMIT`, which resets with a `PRAGMA` on checkin). A lone
-statement is one snapshot either way; a read that needs a transaction belongs in a
-[scope](#scopes). Postgres keeps Core's transaction: SQLAlchemy's asyncpg adapter
+statement is one snapshot either way; a read that needs a transaction goes through
+an [`rf.Connection`](#rfconnection). Postgres keeps Core's transaction: SQLAlchemy's asyncpg adapter
 prepares and executes in two round trips, which a transaction pooler could send to
 different servers ([pgbouncer](GUIDE.md#behind-pgbouncer)), and psycopg discards its
 prepared statements on a `ROLLBACK`, so in autocommit one a migration made stale
@@ -203,8 +193,8 @@ any of the above; use `rf.alias(Model, of=stmt.subquery())`.
 The compatibility track's one-shot, in a transaction as Core runs one: a `SELECT`
 runs without committing, anything else is committed. `parameters` is a
 dict or a list of dicts (executemany), as `AsyncConnection.execute` takes it;
-`**params` merges into it. A statement with no result set gives a *closed*
-`Result` — `.rowcount` works, `.all()` raises `ResourceClosedError`.
+`**params` merges into it. A statement with no result set gives Core's own
+`Result`. An empty list is one execution with no parameters, as in Core.
 
 Writes are Core's: defaults, `onupdate=`, compiling per parameter key set and
 per executemany, `inserted_primary_key` and `rowcount` (psycopg reports -1 for an
@@ -220,88 +210,42 @@ option; 1000 by default), with
 the same SQL and the same rows as Core. Rows come back in parameter order only
 with `.returning(..., sort_by_parameter_order=True)`. The observer is called once
 per statement sent. An `UPDATE` or `DELETE` with `RETURNING` and many sets is
-Core's `sa.exc.StatementError`. `execute_many()` is Core's executemany and returns
-its `rowcount`.
+Core's `sa.exc.StatementError`, as is a statement whose SQL is rewritten per set —
+an expanding `IN`, a literal-execute bind; run those one `execute()` each.
 
 #### `await engine.scalar(...)` / `await engine.scalars(...)`
 
 `execute(...).scalar()` / `.scalars()`; the rows are buffered, so the result
 outlives the connection.
 
-#### `await engine.execute_many(statement, params: Sequence[dict]) -> Any`
-
-Core's executemany, committed; returns its `rowcount`. Empty `params` is a no-op.
-A statement whose SQL is rewritten per set — an expanding `IN`, a literal-execute
-bind — is Core's `sa.exc.StatementError`; run those one `execute()` each inside a
-scope.
-
 #### `await engine.copy_in(table, rows: Sequence[dict], *, columns=None) -> int`
 
 Bulk-load through COPY, postgres only (`UnsupportedError` elsewhere). Values go
 through the same bind processors an INSERT would. `columns` defaults to all;
-every row must carry each named one. `EngineStateError` inside a scope — use
+every row must carry each named one. Committed; inside a transaction, use
 `conn.copy_in()`.
 
-### Schema
-
-`await engine.create_all(metadata)` / `await engine.drop_all(metadata, *,
-ignore_missing=True)`: SQLAlchemy's schema generator through `run_sync`.
-`create_all` is bootstrap (`checkfirst=False`); point Alembic at the same
-`MetaData` for anything that already exists.
-
-### Scopes
-
-#### `async with engine.connect(bind=None, **execution_options) as conn:`
-
-`AsyncEngine.connect()`: commit-as-you-go — the first statement autobegins,
-leaving without `commit()` rolls back.
-
-`bind=` runs on an `AsyncConnection` or `AsyncSession` somebody else owns:
-statements see that transaction's uncommitted writes and roll back with it, and
-rowform neither begins nor ends anything. Flush the session first — rowform reads
-the connection under it, so a pending `add()` is invisible. A session with
-`binds=` hands over its connection to *this* engine (the one `rf.Engine` wraps),
-so one session can serve an `rf.Engine` per database; a session bound nowhere to
-this engine is a `ConfigurationError`. `execution_options`
-with `bind=` and a connection from another driver are both `ConfigurationError`.
-
-#### `async with engine.begin(**execution_options) as conn:`
-
-`AsyncEngine.begin()`: commits on clean exit, rolls back on any exception.
-`execution_options` reach `AsyncConnection.execution_options()` —
-`isolation_level="SERIALIZABLE"`, `postgresql_readonly=True`.
-
-#### `schema_translate_map`
+### `schema_translate_map`
 
 Honoured as Core honours it, from the execution options in force: the wrapped
-engine's (`create_async_engine(url, execution_options={...})`), a scope's
-(`engine.begin(schema_translate_map={...})`, or the connection or session passed
-to `bind=`), or the statement's own. Where more than one carries a map, Core's
-order decides: the scope's, then the engine's, then the statement's. Core compiles
-a statement once for all maps and fills the schema in per execution, so a tenant
-per request is not a compile per request.
+engine's (`create_async_engine(url, execution_options={...})`), the connection's
+(`await sa_conn.execution_options(schema_translate_map={...})`, or a session's),
+or the statement's own. Where more than one carries a map, Core's order decides:
+the connection's, then the engine's, then the statement's. Core compiles a
+statement once for all maps and fills the schema in per execution, so a tenant per
+request is not a compile per request.
 
-`copy_in` follows the same map, on the engine and inside a scope.
+`copy_in` follows the same map, on the engine and on a connection.
 
 A `CoreQuery` from `engine.prepare()` runs as the statement it was compiled from,
 so it is translated wherever it runs, as the statement would be.
-
-Inside either scope, `engine.fetch_*`, `engine.execute*` and `engine.copy_in`
-raise `EngineStateError`: they would take a different pooled connection. The
-guard is a `ContextVar`, so a task started with `asyncio.create_task` inside the
-block inherits it and gets the same error.
-
-#### `async with engine.acquire() as driver_conn:`
-
-The raw driver connection, for anything the engine does not model. Nothing is
-committed.
 
 ### Disconnects
 
 Core's: a driver exception that `dialect.is_disconnect` recognises invalidates the
 pooled connection, so the next borrower gets a fresh one. rowform asks the dialect
-the same way for a COPY, which runs on the driver connection. Bound scopes
-(`bind=`) are never invalidated by rowform — the connection is the caller's.
+the same way for a COPY, which runs on the driver connection, and invalidates the
+`AsyncConnection` it ran on, as Core would.
 
 ### After a migration
 
@@ -319,11 +263,11 @@ running: [GUIDE](GUIDE.md#migrating-under-live-traffic).
 
 ### Errors
 
-A driver error is SQLAlchemy's, raised by Core, or for a COPY or a pipeline as Core
-would raise it: the matching `sa.exc.DBAPIError` subclass (`IntegrityError`,
+A driver error is SQLAlchemy's, raised by Core, or for a COPY as Core would raise
+it: the matching `sa.exc.DBAPIError` subclass (`IntegrityError`,
 `OperationalError`, ...) with `.statement`, `.params` and `.orig`. Code that catches `asyncpg.UniqueViolationError` or `psycopg.errors.*`
 directly must catch the SQLAlchemy class instead, or read `.orig` (asyncpg's own
-exception is `.orig.__cause__`). Inside a pipeline the error has no `.statement`.
+exception is `.orig.__cause__`).
 
 ### `engine.prepare(statement) -> CoreQuery`
 
@@ -339,7 +283,30 @@ when it runs.
 
 ## `rf.Connection`
 
-Yielded by `connect()` and `begin()`. Two tracks, told apart by name.
+```python
+class Connection:
+    def __init__(self, engine: rf.Engine, sa_connection: AsyncConnection): ...
+```
+
+rowform's reads on an `AsyncConnection` you opened, inside its transaction: they
+see its uncommitted writes and roll back with it, and rowform begins nothing
+(except that `copy_in` begins one if none is open, as Core autobegins) and ends
+nothing. There is no `begin()`, `commit()` or `execution_options()` here, because
+`AsyncConnection` already has them: `conn.sa_connection.begin_nested()`.
+
+```python
+async with db.sa_engine.begin() as sa_conn:
+    conn = rf.Connection(db, sa_conn)
+    ...
+async with Session() as session, session.begin():
+    await session.flush()                     # rowform never flushes
+    conn = rf.Connection(db, await session.connection())
+```
+
+The connection must come from the engine `db` wraps, or an `execution_options()`
+copy of it (same pool, so it fires the events rowform listens on); any other is a
+`ConfigurationError`. For a session that binds tables to several engines, take the
+connection for this one: `session.connection(bind_arguments={"clause": table})`.
 
 **Compatibility track** — SQLAlchemy's `Result` over rowform's hydrated rows, so
 every accessor is the upstream implementation:
@@ -349,11 +316,6 @@ every accessor is the upstream implementation:
 | `await conn.execute(stmt, parameters=None, **params)` | `Result`, with Core's `rowcount` (-1 where the driver reports none, as for a sqlite SELECT); a list of dicts is an executemany |
 | `await conn.scalar(stmt, ...)` / `await conn.scalars(stmt, ...)` | as `AsyncConnection` |
 | `await conn.stream(stmt, *, chunk=1000, ...)` / `stream_scalars(...)` | `AsyncResult` / `AsyncScalarResult` over a server cursor; `chunk` is its `yield_per`, which sizes `partitions()` and `fetchmany()` given none |
-| `await conn.exec_driver_sql(sql, parameters=None)` | a literal string, through Core's `exec_driver_sql` |
-| `conn.begin()` / `conn.begin_nested()` | SQLAlchemy's `AsyncTransaction`, unwrapped |
-| `await conn.commit()` / `rollback()` / `close()` | `EngineStateError` on a `bind=` scope |
-| `await conn.execution_options(**opts)` | |
-| `conn.in_transaction()` / `in_nested_transaction()` / `closed` | |
 
 **Hot track** — hydrated objects, no `Result`, no `Row`:
 
@@ -362,10 +324,8 @@ every accessor is the upstream implementation:
 | `await conn.fetch_all(stmt, **params)` | `list[T]`, arity-overloaded as on `Engine` |
 | `await conn.fetch_one(stmt, **params)` | `T \| None` |
 | `conn.fetch_iter(stmt, *, chunk=1000, **params)` | `AsyncIterator[T]` |
-| `await conn.execute_many(stmt, params)` | Core's `rowcount` |
 | `await conn.copy_in(table, rows, *, columns=None)` | postgres only |
-| `conn.pipeline()` | psycopg only: statements go out without waiting; errors arrive at the block's end. A statement that returns rows is `UnsupportedError` inside one: Core reads a result as it executes, and a pipelined statement has none yet |
-| `conn.connection` / `conn.sa_connection` | the driver connection, and SQLAlchemy's |
+| `conn.sa_connection` | the `AsyncConnection` it reads on |
 
 The tracks differ in one place: for a single selected entity `execute().all()`
 gives `[Row(User,)]` and `fetch_all()` gives `[User]`. At two or more they agree.
@@ -377,10 +337,6 @@ model is keyed by its class name, and a column beside it keeps its own name even
 where Core's would be suffixed against the model's columns. A NULL in a single
 selected column is a row like any other: `one()` gives `(None,)`, `scalar_one()`
 gives `None`.
-
-### `rf.active_connection() -> Connection | None`
-
-The innermost scope open in this task (bound scopes included).
 
 ## `rf.Observer`
 
@@ -397,19 +353,6 @@ total), and what Core's statement cache did: `context.cache_hit`, a
 Exceptions propagate. `logging.getLogger("rowform")` logs each hydrator build (with
 source) at DEBUG; Core's own `echo` logs the SQL.
 
-## `rf.Around`
-
-```python
-Around = Callable[[str], AbstractContextManager[Any]]
-```
-
-Called with the SQL (for `copy_in`, `COPY table (columns)`) of every statement Core
-sends for a rowform call. The context manager is entered as the cursor executes and
-exited when it returns or raises, seeing the exception as Core raises it. A stream
-is one statement, so one span: fetching its later chunks is not inside it, and it is
-never held across a `yield`, so a contextvar-based span (OpenTelemetry) is not left
-current while the consumer's code runs. Rows are hydrated outside it.
-
 ## Errors
 
 All inherit `RowformError` and the builtin they replaced.
@@ -417,12 +360,10 @@ All inherit `RowformError` and the builtin they replaced.
 | | also a | raised when |
 |---|---|---|
 | `DeclarationError` | `TypeError` | a model cannot become a table; `alias(of=)` columns mismatch — at class creation |
-| `ConfigurationError` | `TypeError`, `ValueError` | an engine or scope option it cannot honour |
+| `ConfigurationError` | `TypeError`, `ValueError` | an engine, connection or option it cannot honour |
 | `UnsupportedError` | `NotImplementedError` | the driver has no such capability |
 | `StatementError` | `ValueError` | right statement, wrong method |
 | `PlanError` | `ValueError` | the result's shape and the plan disagree |
-| `EngineStateError` | `RuntimeError` | an engine one-shot inside a scope; ending a `bind=` transaction |
-| `CacheMismatchError` | `RuntimeError` | under `verify_cache=True`, a cache hit that is not what the statement compiles to |
 
 ### `rf.UncacheableStatementWarning`
 
@@ -449,5 +390,4 @@ SQLAlchemy (see [Disconnects](#disconnects) and the Errors note below it).
 | `rf.CoreQuery` | one statement compiled for one dialect: `.statement`, `.sql`, `.returns_rows`, `.is_select`, `.entities`; it runs as `.statement` |
 | `rf.plan(statement, compiled=None) -> Plan` | what the rows mean, from the statement compiled for its dialect when given (without it the FROM list is found by a dialect-less compile, which refuses what only a dialect renders): a from clause selected whole is a model, anything else a scalar (a bare `text()` included); a hand-listed full column list stays scalars. `Plan.wrap` is true at two or more entities |
 | `rf.compile_hydrator(plan, width)` | the generated `rows -> list` function over rows Core has decoded; source on `__source__`; `PlanError` if `width` is not the plan's column count |
-| `rf.Driver` / `rf.driver_for(dialect)` | what differs per driver once Core runs every statement: `configure` (the sqlite recipe), `autocommit` (a one-shot read's execution options; sqlite only), `on_cancelled` (interrupting sqlite), `copy_in`, `pipeline`, and `errors`/`translate` for SQLAlchemy-compatible errors from those two; each takes `native(dbapi_connection)`, the driver connection (on asyncpg, SQLAlchemy's adapter around it) |
 | `rf.__version__` | single-sourced into the package metadata |

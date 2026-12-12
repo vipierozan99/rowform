@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import examples, pg_url, sqlite_url
+from conftest import bound, examples, pg_url, sqlite_url
 from hypothesis import HealthCheck, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
@@ -92,7 +92,7 @@ class SharedTransaction(RuleBasedStateMachine):
         await self.owner.execute(statement, parameters)
 
     async def _rowform(self, statement: Any, parameters: Any = None) -> None:
-        async with self.db.connect(bind=self.owner) as conn:
+        async with bound(self.db, self.owner) as conn:
             await conn.execute(statement, parameters)
 
     def _write(self, through: str, statement: Any, parameters: Any = None) -> None:
@@ -183,7 +183,7 @@ class SharedTransaction(RuleBasedStateMachine):
 
         async def go() -> tuple[Any, Any]:
             through_core = [tuple(row) for row in await self.owner.execute(READ)]
-            async with self.db.connect(bind=self.owner) as conn:
+            async with bound(self.db, self.owner) as conn:
                 through_rowform = await conn.fetch_all(READ)
             return through_core, through_rowform
 

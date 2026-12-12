@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author
+from conftest import Author, begin
 from sqlalchemy.dialects.sqlite import aiosqlite
 
 import rowform
@@ -42,7 +42,7 @@ class TestItLimits:
         assert "LIMIT" in seen[0].upper()
 
     async def test_inside_a_transaction_too(self, engine, rows_returned):
-        async with engine.begin() as conn:
+        async with begin(engine) as conn:
             await conn.fetch_one(sa.select(Author))
         assert rows_returned == [1]
 
