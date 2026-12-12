@@ -43,6 +43,30 @@ class TestLifecycle:
         with pytest.raises(rf.ConfigurationError, match="create_async_engine"):
             rf.Engine(sqlite_url(sqlite_path))  # pyright: ignore[reportArgumentType]
 
+    async def test_wrapping_an_engine_again_keeps_no_old_wrapper(self, engine):
+        """The cursor listeners are the engine's for its lifetime, so they must not
+        hold a wrapper: one per request would never be freed."""
+        import gc
+        import weakref
+
+        before = len(engine.sa_engine.sync_engine.dispatch.before_cursor_execute)
+        dropped = weakref.ref(rf.Engine(engine.sa_engine))
+        gc.collect()
+        assert dropped() is None
+        assert len(engine.sa_engine.sync_engine.dispatch.before_cursor_execute) == before
+
+    async def test_two_wrappers_each_report_their_own_statements(self, engine):
+        other = rf.Engine(engine.sa_engine.execution_options(compiled_cache={}))
+        mine: list[str] = []
+        theirs: list[str] = []
+        engine.observer = lambda sql, *_: mine.append(sql)
+        other.observer = lambda sql, *_: theirs.append(sql)
+        await engine.fetch_all(sa.select(Author.id))
+        await other.fetch_all(sa.select(Author.name))
+        engine.observer = None
+        assert ["name" in sql for sql in mine + theirs] == [False, True]
+        assert len(mine) == len(theirs) == 1
+
     async def test_disposing_the_engine_is_the_callers_business(self, tmp_path):
         """rowform never disposes what it did not open, so a disposed engine
         fails as SQLAlchemy's, not with an invented state error."""
@@ -318,6 +342,28 @@ class TestStatementMatrix:
             sa.select(Book, newest).join(newest, Book.author_id == newest.id).order_by(Book.id)
         )
         assert [(b.title, a.name) for b, a in rows] == [("typography", "carol")]
+
+    @pytest.mark.parametrize("first", ["core", "another rf.Engine"])
+    async def test_an_outer_join_compiled_first_for_another_statement(self, engine, first):
+        """Core's cache hands back the compile of whichever equal statement ran first.
+        The unmatched side is still `None`, though the FROM objects that compile saw
+        are not this statement's."""
+
+        def statement():
+            books = rf.alias(Book, of=sa.select(Book).subquery("other"))
+            return (
+                sa.select(Author, books)
+                .outerjoin(books, books.author_id == Author.id)
+                .order_by(Author.id, books.id)
+            )
+
+        if first == "core":
+            async with engine.sa_engine.connect() as conn:
+                await conn.execute(statement())
+        else:
+            await rf.Engine(engine.sa_engine).fetch_all(statement())
+        rows = await engine.fetch_all(statement())
+        assert [(a.name, b is None) for a, b in rows][-1] == ("dan", True)
 
     async def test_group_by_and_having(self, engine):
         rows = await engine.fetch_all(

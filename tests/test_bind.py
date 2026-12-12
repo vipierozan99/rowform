@@ -180,6 +180,24 @@ class TestItRefusesAnotherEnginesConnection:
         finally:
             await other.dispose()
 
+    async def test_one_that_only_shares_its_pool(self, pair):
+        """A second engine handed the same pool fires none of the first's events."""
+        db, sa_engine = pair
+        other = create_async_engine(sa_engine.url, pool=sa_engine.sync_engine.pool)
+        async with other.connect() as theirs:
+            with pytest.raises(rf.ConfigurationError, match="not from this rf.Engine's engine"):
+                rf.Connection(db, theirs)
+
+    async def test_the_parent_of_the_copy_it_wraps(self, pair):
+        """A copy's events are its own plus its parent's, not the other way round."""
+        _, sa_engine = pair
+        db = rf.Engine(sa_engine.execution_options(compiled_cache={}))
+        async with sa_engine.connect() as theirs:
+            with pytest.raises(rf.ConfigurationError, match="not from this rf.Engine's engine"):
+                rf.Connection(db, theirs)
+        async with db.sa_engine.execution_options(stream_results=False).connect() as copy:
+            assert await rf.Connection(db, copy).fetch_all(sa.select(Author.name)) == ["ada"]
+
     async def test_one_from_another_driver(self, pg_dsn, pair, tmp_path):
         """Needs a real postgres for the other side; it skips with the rest of the
         postgres suite."""

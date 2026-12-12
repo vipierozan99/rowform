@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncResult, AsyncScalarResult
+from sqlalchemy.util import await_only
 
 from . import result as _result
 from .errors import ConfigurationError, StatementError
@@ -47,8 +48,7 @@ class Connection:
     __slots__ = ("_engine", "sa_connection")
 
     def __init__(self, engine: Any, sa_connection: AsyncConnection):
-        # Same pool: the connection fires the cursor events the engine listens on.
-        if sa_connection.engine.sync_engine.pool is not engine.sa_engine.sync_engine.pool:
+        if not _descends(sa_connection.engine.sync_engine, engine.sa_engine.sync_engine):
             raise ConfigurationError(
                 f"that connection is not from this rf.Engine's engine "
                 f"({engine.sa_engine.url!r}); wrap the engine it came from"
@@ -127,8 +127,24 @@ class Connection:
         result, run, statement = await engine._execute(
             self.sa_connection, statement, bound, stream=chunk
         )
-        shape = engine._shape(statement, result)
+        try:
+            shape = engine._shape(statement, result)
+        except BaseException:
+            await result.close()
+            raise
         total = 0
+        reported = False
+
+        def report() -> None:
+            nonlocal reported
+            if not reported:
+                reported = True
+                engine._observe(run, total, result)
+
+        def close() -> None:
+            # Closing ours closes Core's cursor, read to the end or not at all.
+            await_only(result.close())
+            report()
 
         async def chunks(size: int | None) -> AsyncIterator[list[Any]]:
             nonlocal total
@@ -141,12 +157,12 @@ class Connection:
                     total += len(part)
                     yield shape.hydrate(part)
             finally:
-                engine._observe(run, total, result)
+                report()
 
         # `yield_per` is what Core's stream carries, and what sizes `partitions()`
         # and `fetchmany()` when the caller gives none.
-        hydrated = _result.chunked_result(shape.plan, shape.metadata, chunks).yield_per(chunk)
-        return AsyncResult(hydrated)
+        hydrated = _result.chunked_result(shape.plan, shape.metadata, chunks, close)
+        return AsyncResult(hydrated.yield_per(chunk))
 
     async def stream_scalars(
         self, statement: Any, parameters: Any = None, *, chunk: int = 1000, **params: Any
@@ -288,19 +304,33 @@ class Connection:
 class _Run:
     """One rowform statement going through Core, as its cursor events see it."""
 
-    __slots__ = ("engine", "start", "statements")
+    __slots__ = ("caller", "engine", "start", "statements")
 
-    def __init__(self, engine: Any):
+    def __init__(self, engine: Any, caller: Any = None):
         self.engine = engine
         #: `[sql, seconds]` per statement Core sent for this execute.
         self.statements: list[list[Any]] = []
         self.start = 0.0
+        #: The frame outside rowform that ran an unprepared statement, which an
+        #: `UncacheableStatementWarning` names; `None` once warned, or if prepared.
+        self.caller = caller
 
 
 #: The rowform statement this task is running, for the engine's cursor events.
 _RUNNING: contextvars.ContextVar[_Run | None] = contextvars.ContextVar(
     "rowform_running", default=None
 )
+
+
+def _descends(sync_engine: Any, root: Any) -> bool:
+    """Whether `sync_engine` is `root` or an `execution_options()` copy of it, whose
+    events include `root`'s: one that only shares its pool fires none of them.
+    `OptionEngine._proxied` is SQLAlchemy-private."""
+    while sync_engine is not root:
+        sync_engine = getattr(sync_engine, "_proxied", None)
+        if sync_engine is None:
+            return False
+    return True
 
 
 async def _partitions(run: _Run, result: Any, size: int) -> AsyncIterator[list[Any]]:

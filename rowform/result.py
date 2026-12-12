@@ -101,13 +101,30 @@ def result_for(plan: Plan, metadata: Any, hydrated: list[Any], rowcount: int) ->
     )
 
 
+class _OnClose:
+    """Stands in for the `raw` result `IteratorResult` soft-closes when it is
+    exhausted or closed, so the stream's source closes with it, once."""
+
+    __slots__ = ("_close",)
+
+    def __init__(self, close: Callable[[], None]):
+        self._close: Callable[[], None] | None = close
+
+    def _soft_close(self, hard: bool = False, **kw: Any) -> None:
+        close, self._close = self._close, None
+        if close is not None:
+            close()
+
+
 def chunked_result(
     plan: Plan,
     metadata: Any,
     make_chunks: Callable[[int | None], AsyncIterator[list[Any]]],
+    on_close: Callable[[], None],
 ) -> ChunkedIteratorResult:
     """A streaming `Result` fed by an async generator. `AsyncResult` runs the sync
-    `Result` inside `greenlet_spawn`, which is what makes `await_only` legal here.
+    `Result` inside `greenlet_spawn`, which is what makes `await_only` legal here,
+    in `make_chunks` and in `on_close` alike.
     """
 
     def sync_chunks(size: int | None) -> Iterator[list[Any]]:
@@ -119,5 +136,8 @@ def chunked_result(
                 return
 
     return ChunkedIteratorResult(
-        metadata, sync_chunks, source_supports_scalars=_scalar_source(plan)
+        metadata,
+        sync_chunks,
+        source_supports_scalars=_scalar_source(plan),
+        raw=_OnClose(on_close),  # pyright: ignore[reportArgumentType]
     )
