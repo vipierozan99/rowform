@@ -22,5 +22,4 @@ untrusted input you are choosing what goes into generated code, as with
 
 rowform generates no SQL. Statements are compiled by SQLAlchemy Core and run as
 parameterised queries with bound values. `copy_in` quotes table and column
-identifiers through the dialect's preparer. `Connection.exec_driver_sql()` sends
-a raw string uncompiled — do not build one from untrusted input.
+identifiers through the dialect's preparer.
