@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author
+from conftest import Author, begin
 
 #: `(module, class)` each driver raises, keyed by `dialect.driver`.
 UNIQUE_VIOLATION = {
@@ -51,7 +51,7 @@ def assert_wrapped(caught, wrapper: type[sa.exc.DBAPIError], expected: tuple[str
 class TestUniqueViolation:
     async def test_inside_a_scope_it_is_the_drivers_own(self, engine):
         with pytest.raises(Exception) as caught:
-            async with engine.begin() as conn:
+            async with begin(engine) as conn:
                 await conn.execute(duplicate())
         assert_wrapped(caught, sa.exc.IntegrityError, UNIQUE_VIOLATION[engine.dialect.driver])
 
@@ -71,18 +71,18 @@ class TestUniqueViolation:
         assert ours.value.statement == theirs.value.statement
         assert ours.value.code == theirs.value.code
 
-    async def test_execute_many_marks_the_failure_as_multi(self, engine):
+    async def test_an_executemany_marks_the_failure_as_multi(self, engine):
         with pytest.raises(sa.exc.IntegrityError) as caught:
-            async with engine.begin() as conn:
-                await conn.execute_many(
+            async with begin(engine) as conn:
+                await conn.execute(
                     sa.insert(Author.__table__), [{"id": 1, "name": "x", "active": True}]
                 )
         assert caught.value.params is not None
 
     async def test_a_driver_sql_error_is_wrapped_too(self, engine):
         with pytest.raises(sa.exc.DBAPIError):
-            async with engine.begin() as conn:
-                await conn.exec_driver_sql("SELECT no_such_column FROM t_authors")
+            async with begin(engine) as conn:
+                await conn.sa_connection.exec_driver_sql("SELECT no_such_column FROM t_authors")
 
 
 class TestMalformedStatement:

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Book, Wide, engine_at, pg_url, seed, sqlite_db
+from conftest import Author, Book, Wide, begin, connect, engine_at, pg_url, seed, sqlite_db
 
 import rowform
 
@@ -175,7 +175,7 @@ class TestConnectionHandling:
             await original(self)
 
         monkeypatch.setattr(AsyncResult, "close", spy)
-        async with engine.connect() as conn:
+        async with connect(engine) as conn:
             rows = conn.fetch_iter(sa.select(Author), chunk=1)
             async for _ in rows:
                 break
@@ -189,15 +189,8 @@ class TestConnectionHandling:
                     break
             assert await db.fetch_all(sa.select(Author))
 
-    async def test_it_is_refused_on_the_engine_inside_a_transaction(self, engine):
-        """Same reason `fetch_all` is: it would take a different pooled connection
-        and miss the transaction's uncommitted writes."""
-        async with engine.begin():
-            with pytest.raises(rowform.EngineStateError, match="fetch_iter"):
-                await collect(engine.fetch_iter(sa.select(Author)))
-
     async def test_streaming_inside_a_transaction_sees_its_writes(self, engine):
-        async with engine.begin() as conn:
+        async with begin(engine) as conn:
             await conn.execute(
                 sa.insert(Author.__table__).values(id=8001, name="uncommitted", active=True)
             )
@@ -205,7 +198,7 @@ class TestConnectionHandling:
         assert "uncommitted" in names
 
     async def test_a_savepoint_can_stream_too(self, engine):
-        async with engine.begin() as conn, conn.begin_nested():
+        async with begin(engine) as conn, conn.sa_connection.begin_nested():
             rows = await collect(conn.fetch_iter(sa.select(Author), chunk=2))
         assert rows
 
@@ -249,7 +242,7 @@ class TestStatementsItRefuses:
         """
         async with engine_at(pg_url(pg_dsn, "psycopg")) as db:
             await seed(db)
-            async with db.begin() as conn:
+            async with begin(db) as conn:
                 outer = conn.fetch_iter(sa.select(Author).order_by(Author.id), chunk=1)
                 try:
                     async for _first in outer:

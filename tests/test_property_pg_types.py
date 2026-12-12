@@ -25,7 +25,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import engine_at, examples, pg_url
+from conftest import create_all, drop_all, engine_at, examples, pg_url
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy.dialects import postgresql as pg
@@ -201,9 +201,9 @@ def url(request):
         async with engine_at(url) as db:
             async with db.sa_engine.begin() as conn:
                 await conn.execute(sa.text("CREATE EXTENSION IF NOT EXISTS hstore"))
-            await db.drop_all(Base.metadata)
+            await drop_all(db, Base.metadata)
             if create:
-                await db.create_all(Base.metadata)
+                await create_all(db, Base.metadata)
 
     asyncio.run(table(create=True))
     yield url

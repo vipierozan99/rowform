@@ -15,7 +15,6 @@ from typing import Any
 from sqlalchemy.engine.result import (
     ChunkedIteratorResult,
     IteratorResult,
-    SimpleResultMetaData,
 )
 from sqlalchemy.util import await_only
 
@@ -73,20 +72,6 @@ class _Result(IteratorResult):
         return True
 
 
-class _NoRows(_Result):
-    """A statement with no result set: closed on construction so row accessors raise
-    `ResourceClosedError`, as SQLAlchemy does, rather than returning `[]`.
-    """
-
-    def __init__(self, rowcount: int = -1):
-        super().__init__(SimpleResultMetaData([]), iter(()), rowcount)
-        self.close()
-
-    @property
-    def returns_rows(self) -> bool:
-        return False
-
-
 def _scalar_source(plan: Plan) -> bool:
     """Whether each hydrated item can always stand in for its row. `IteratorResult`
     reads a bare `None` from a scalar source as "no more rows", so a lone slot that
@@ -114,10 +99,6 @@ def result_for(plan: Plan, metadata: Any, hydrated: list[Any], rowcount: int) ->
         rowcount,
         _source_supports_scalars=scalars,
     )
-
-
-def no_rows() -> _NoRows:
-    return _NoRows()
 
 
 def chunked_result(

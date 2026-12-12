@@ -164,12 +164,12 @@ async def shapes() -> None:
     # `execute(stmt, parameters)` shape, which the hot track does not take.
     await engine.fetch_all(sa.select(Author), {"id": 1})  # pyright: ignore[reportCallIssue]
 
-    # The scope's own methods are the ones that see its uncommitted state, and
-    # `EngineStateError` says so at runtime — but a `Connection` is not an
-    # `Engine`, so what it does *not* have is caught before that.
-    async with engine.begin() as conn:
+    # A `Connection` is not an `Engine`, and not an `AsyncConnection` either: what
+    # it does not have is caught before it runs.
+    async with engine.sa_engine.begin() as sa_conn:
+        conn = rf.Connection(engine, sa_conn)
         conn.prepare(sa.select(Author))  # pyright: ignore[reportAttributeAccessIssue]
-        await conn.create_all(Base.metadata)  # pyright: ignore[reportAttributeAccessIssue]
+        await conn.commit()  # pyright: ignore[reportAttributeAccessIssue]
 
         # The connection declares its own overloads rather than inheriting the
         # engine's, so the hot track's row types are pinned on both.

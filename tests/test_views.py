@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Book
+from conftest import Author, Book, connect, create_all, drop_all
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Mapped
 
@@ -79,10 +79,10 @@ class TestDeclaration:
 async def views(engine):
     metadata = sa.MetaData()
     view = ada_books(metadata)
-    await engine.drop_all(metadata)
-    await engine.create_all(metadata)
+    await drop_all(engine, metadata)
+    await create_all(engine, metadata)
     yield metadata, view
-    await engine.drop_all(metadata)
+    await drop_all(engine, metadata)
 
 
 class TestOnTheDatabase:
@@ -99,27 +99,27 @@ class TestOnTheDatabase:
 
     async def test_create_all_twice_is_harmless(self, engine, views):
         metadata, _ = views
-        await engine.create_all(metadata)
+        await create_all(engine, metadata)
 
     async def test_drop_all_drops_it(self, engine, views):
         metadata, view = views
-        await engine.drop_all(metadata)
-        async with engine.connect() as conn:
+        await drop_all(engine, metadata)
+        async with connect(engine) as conn:
             names = await conn.sa_connection.run_sync(
                 lambda sync: sa.inspect(sync).get_view_names()
             )
         assert view.name not in names
-        await engine.create_all(metadata)  # the fixture drops it again
+        await create_all(engine, metadata)  # the fixture drops it again
 
     async def test_a_view_over_a_view(self, engine, views):
         """Created in declaration order and dropped in reverse, so nothing needs
         CASCADE, which would also drop objects rowform does not know about."""
         metadata, base = views
         top = rf.view("v_ada_first", metadata, sa.select(base).where(base.c.id == 10))
-        await engine.create_all(metadata)
+        await create_all(engine, metadata)
         assert await engine.fetch_all(sa.select(top.c.title)) == ["structures"]
-        await engine.drop_all(metadata)
-        await engine.create_all(metadata)
+        await drop_all(engine, metadata)
+        await create_all(engine, metadata)
         assert rf.views(metadata)["v_ada_first"] is top
 
 

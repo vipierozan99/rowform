@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 import sqlalchemy as sa
-from conftest import engine_at, pg_url, sqlite_url
+from conftest import create_all, drop_all, engine_at, pg_url, sqlite_url
 
 T = sa.Table(
     "t_many_defaults",
@@ -36,10 +36,10 @@ def url(request) -> str:
 @pytest.fixture
 async def db(url):
     async with engine_at(url) as db:
-        await db.drop_all(T.metadata)
-        await db.create_all(T.metadata)
+        await drop_all(db, T.metadata)
+        await create_all(db, T.metadata)
         yield db
-        await db.drop_all(T.metadata)
+        await drop_all(db, T.metadata)
 
 
 async def _cores(db) -> list[tuple]:

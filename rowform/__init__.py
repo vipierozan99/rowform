@@ -13,18 +13,15 @@
     users = await db.fetch_all(sa.select(User).where(User.name == "ada"))  # list[User]
 
 `fetch_*` returns hydrated objects; `execute()` returns SQLAlchemy's own `Result`.
-`db.connect(bind=session)` reads inside an existing session's transaction.
+`rf.Connection(db, conn)` reads on a SQLAlchemy `AsyncConnection` you opened, inside its transaction.
 """
 
 from .compile import compile_hydrator
-from .connection import Connection, active_connection
-from .drivers import Driver, driver_for
-from .engine import Around, Engine, Observer
+from .connection import Connection
+from .engine import Engine, Observer
 from .errors import (
-    CacheMismatchError,
     ConfigurationError,
     DeclarationError,
-    EngineStateError,
     PlanError,
     RowformError,
     StatementError,
@@ -41,18 +38,14 @@ __version__ = "0.1.0"
 
 __all__ = [
     "DEFAULT_TYPE_MAP",
-    "Around",
     "Base",
-    "CacheMismatchError",
     "ConfigurationError",
     "Connection",
     "CoreQuery",
     "CreateView",
     "DeclarationError",
-    "Driver",
     "DropView",
     "Engine",
-    "EngineStateError",
     "ModelMeta",
     "Observer",
     "Plan",
@@ -63,10 +56,8 @@ __all__ = [
     "UnsupportedError",
     "View",
     "__version__",
-    "active_connection",
     "alias",
     "compile_hydrator",
-    "driver_for",
     "mapped_column",
     "model_for",
     "plan",

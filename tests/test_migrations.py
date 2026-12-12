@@ -25,6 +25,8 @@ import pytest
 import sqlalchemy as sa
 from conftest import (
     PGBOUNCERS,
+    begin,
+    bound,
     pg_url,
     pgbouncer_config,
     require_pgbouncer,
@@ -231,8 +233,8 @@ async def build_schema(url: str, shape: str) -> None:
     admin = create_async_engine(url)
     try:
         await drop_schema(admin)
-        await rf.Engine(admin).create_all(MigrationBase.metadata)
         async with admin.begin() as conn:
+            await conn.run_sync(MigrationBase.metadata.create_all)
             await conn.execute(sa.insert(_items), ROWS)
             if SHAPES[shape][0] != "view":
                 await conn.exec_driver_sql("DROP VIEW m_items_v")
@@ -266,9 +268,9 @@ def runner(context: str, engine: Any, statement: Any, params: dict[str, Any], mo
             if context == "outside":
                 return rows_of(await db.fetch_all(statement, **params))
             if context == "scope":
-                async with db.begin() as conn:
+                async with begin(db) as conn:
                     return rows_of(await conn.fetch_all(statement, **params))
-            async with AsyncSession(db.sa_engine) as session, db.connect(bind=session) as conn:
+            async with AsyncSession(db.sa_engine) as session, bound(db, session) as conn:
                 return rows_of(await conn.fetch_all(statement, **params))
 
         return run

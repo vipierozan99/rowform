@@ -12,14 +12,13 @@ nothing per row.
 
 from __future__ import annotations
 
-import contextvars
 import logging
 import warnings
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing
 
 import pytest
 import sqlalchemy as sa
-from conftest import Author, seed, sqlite_db
+from conftest import Author, begin, connect, seed, sqlite_db
 from sqlalchemy import event
 from sqlalchemy.engine.interfaces import CacheStats
 
@@ -43,7 +42,7 @@ class TestObserver:
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        async with engine.connect() as conn:
+        async with connect(engine) as conn:
             rows = (await conn.execute(sa.select(Author))).all()
 
         assert [count for _sql, _seconds, count, _cache in seen] == [len(rows)]
@@ -52,7 +51,7 @@ class TestObserver:
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        async with engine.connect() as conn:
+        async with connect(engine) as conn:
             result = await conn.stream(sa.select(Author).order_by(Author.id), chunk=3)
             names = [a.name async for a in result.scalars()]
 
@@ -76,11 +75,11 @@ class TestObserver:
         assert len(seen) == 1
         assert seen[0][2] is None
 
-    async def test_execute_many_is_reported_once(self, engine):
+    async def test_an_executemany_is_reported_once(self, engine):
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        await engine.execute_many(
+        await engine.execute(
             sa.insert(Author.__table__),
             [
                 {"id": 7101, "name": "alan", "active": True},
@@ -97,7 +96,7 @@ class TestObserver:
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        async with engine.begin() as conn:
+        async with begin(engine) as conn:
             await conn.execute(
                 sa.insert(Author.__table__).values(id=7201, name="ken", active=True)
             )
@@ -105,20 +104,21 @@ class TestObserver:
 
         assert len(seen) == 2
 
-    async def test_each_kind_of_statement_in_a_scope_reports_its_sql_and_time(self, engine):
+    async def test_each_of_rowforms_statements_in_a_scope_reports_its_sql_and_time(self, engine):
+        """The caller's own Core statement on the same connection is not rowform's
+        to report: Core's events, or its echo, already see it."""
         seen: list[tuple[str, float, int | None]] = []
         engine.observer = lambda *call: seen.append(call)
 
-        async with engine.begin() as conn:
+        async with begin(engine) as conn:
             await conn.execute(sa.update(Author.__table__).values(active=True))
-            await conn.execute_many(
+            await conn.execute(
                 sa.update(Author.__table__).where(Author.id == sa.bindparam("who")),
                 [{"who": 1, "active": False}],
             )
-            await conn.exec_driver_sql("UPDATE t_authors SET active = false")
+            await conn.sa_connection.exec_driver_sql("UPDATE t_authors SET active = false")
 
-        assert [sql.split()[0] for sql, *_ in seen] == ["UPDATE"] * 3
-        assert seen[2][0] == "UPDATE t_authors SET active = false"
+        assert [sql.split()[0] for sql, *_ in seen] == ["UPDATE"] * 2
         assert all(0 <= seconds < 10 for _sql, seconds, *_ in seen)
 
     async def test_an_abandoned_stream_is_still_reported(self, engine):
@@ -187,81 +187,6 @@ class TestObserver:
             await engine.fetch_all(sa.select(Author))
 
         assert any("slow query" in record.message for record in caplog.records)
-
-
-_CURRENT: contextvars.ContextVar[str | None] = contextvars.ContextVar("span", default=None)
-
-
-class Spans:
-    """A stand-in tracer: what OpenTelemetry's `start_as_current_span` does to the
-    context, plus a record of what each span saw."""
-
-    def __init__(self):
-        self.spans: list[dict] = []
-
-    @contextmanager
-    def __call__(self, sql: str):
-        span = {"sql": sql, "error": None}
-        self.spans.append(span)
-        token = _CURRENT.set(sql)
-        try:
-            yield span
-        except BaseException as err:
-            span["error"] = err
-            raise
-        finally:
-            _CURRENT.reset(token)
-
-
-class TestAround:
-    async def test_every_round_trip_gets_a_span(self, engine):
-        spans = Spans()
-        engine.around = spans
-        await engine.fetch_all(sa.select(Author))
-        await engine.execute(sa.insert(Author.__table__).values(id=7301, name="a", active=True))
-        await engine.execute_many(
-            sa.insert(Author.__table__),
-            [{"id": 7302, "name": "b", "active": True}, {"id": 7303, "name": "c", "active": True}],
-        )
-        async with engine.begin() as conn:
-            await conn.execute(sa.delete(Author.__table__).where(Author.id > 7300))
-        assert [s["sql"].split()[0] for s in spans.spans] == ["SELECT", "INSERT", "INSERT", "DELETE"]
-        assert _CURRENT.get() is None
-
-    async def test_a_failed_statement_is_seen_by_the_span(self, engine):
-        spans = Spans()
-        engine.around = spans
-        with pytest.raises(sa.exc.IntegrityError):
-            await engine.execute(sa.insert(Author.__table__).values(id=1, name="dup", active=True))
-        assert isinstance(spans.spans[-1]["error"], sa.exc.IntegrityError)
-
-    async def test_a_stream_is_never_in_a_span_while_the_consumer_runs(self, engine):
-        """Held across a yield, the span would be current for the caller's own work."""
-        spans = Spans()
-        engine.around = spans
-        outside: list[str | None] = []
-        statement = sa.select(Author).order_by(Author.id)
-        async with engine.connect() as conn, aclosing(conn.fetch_iter(statement, chunk=2)) as rows:
-            async for _ in rows:
-                outside.append(_CURRENT.get())
-        assert outside == [None] * 4
-        assert len(spans.spans) == 1, "one span per statement; a chunk fetch is not one"
-
-    async def test_the_execute_stream_is_spanned_once(self, engine):
-        spans = Spans()
-        engine.around = spans
-        async with engine.connect() as conn:
-            result = await conn.stream(sa.select(Author.name).order_by(Author.id), chunk=2)
-            names = [row[0] async for row in result]
-        assert names == ["ada", "brian", "carol", "dan"]
-        assert len(spans.spans) == 1
-
-    async def test_it_can_be_passed_to_the_constructor(self, sqlite_path):
-        spans = Spans()
-        async with sqlite_db(sqlite_path, around=spans) as db:
-            await seed(db)
-            await db.fetch_all(sa.select(Author))
-        assert any(s["sql"].startswith("SELECT") for s in spans.spans)
 
 
 class TestLogging:
@@ -345,7 +270,7 @@ class TestTheObserverIsToldWhatTheCacheDid:
         assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT]
 
     async def test_inside_a_scope(self, engine, statuses):
-        async with engine.begin() as conn:
+        async with begin(engine) as conn:
             await conn.fetch_all(by_id(1))
             await conn.fetch_one(by_id(2))
             await conn.execute(by_id(3))
@@ -353,10 +278,10 @@ class TestTheObserverIsToldWhatTheCacheDid:
 
     async def test_writes_inside_a_scope(self, engine, statuses):
         sets = [{"id": 8301, "name": "a", "active": True}]
-        async with engine.begin() as conn:
+        async with begin(engine) as conn:
             for n in (8302, 8303):
                 await conn.execute(sa.insert(Author.__table__).values(id=n, name="a", active=True))
-            await conn.execute_many(sa.insert(Author.__table__), sets)
+            await conn.execute(sa.insert(Author.__table__), sets)
         # Core compiles an executemany apart from a single execute.
         assert statuses == [CacheStats.CACHE_MISS, CacheStats.CACHE_HIT, CacheStats.CACHE_MISS]
 

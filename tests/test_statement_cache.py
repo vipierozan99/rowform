@@ -20,7 +20,7 @@ from sqlalchemy.orm import Mapped
 
 import rowform
 
-# These count entries, so each test's engine keeps its own cache.
+# These assert cache hits, which mutmut's rerun cannot keep (`own_cache`).
 pytestmark = pytest.mark.own_cache
 
 

@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import engine_at, examples, pg_url, sqlite_url
+from conftest import begin, connect, engine_at, examples, pg_url, sqlite_url
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import event
@@ -81,18 +81,18 @@ async def _perform(db: Any, op: tuple[Any, ...]) -> None:
         ((id, n),) = op[1]
         await db.execute(sa.insert(T).values(id=id, n=n))
     elif kind == "many":
-        await db.execute_many(sa.insert(T), [{"id": id, "n": n} for id, n in op[1]])
+        await db.execute(sa.insert(T), [{"id": id, "n": n} for id, n in op[1]])
     elif kind == "begin":
-        async with db.begin() as conn:
+        async with begin(db) as conn:
             for id, n in op[1]:
                 await conn.execute(sa.insert(T).values(id=id, n=n))
             await conn.fetch_all(READ)
     else:
-        async with db.connect() as conn:
+        async with connect(db) as conn:
             for id, n in op[1]:
                 await conn.execute(sa.insert(T).values(id=id, n=n))
             if op[2]:
-                await conn.commit()
+                await conn.sa_connection.commit()
 
 
 def _arm(db: Any, at: int, after: bool) -> tuple[list[int], Any]:

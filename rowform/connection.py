@@ -1,28 +1,27 @@
-"""One checked-out connection, two ways to read it.
+"""rowform's reads on an `AsyncConnection` the caller opened, two ways.
 
-Methods spelled as SQLAlchemy spells them (`execute`, `scalars`, `stream`,
-`begin`, `commit`) behave as SQLAlchemy's do: `execute()` hands rowform's
-hydrated rows to SQLAlchemy's own `Result` (`result.py`). Methods spelled
-`fetch_*` are rowform's and return plain hydrated objects with no `Row`.
+Methods spelled as SQLAlchemy spells them (`execute`, `scalars`, `stream`) behave
+as SQLAlchemy's do: `execute()` hands rowform's hydrated rows to SQLAlchemy's own
+`Result` (`result.py`). Methods spelled `fetch_*` are rowform's and return plain
+hydrated objects with no `Row`.
 
-Transactions are SQLAlchemy's: `begin()`/`begin_nested()` return its
-`AsyncTransaction` unwrapped, and the first statement autobegins as it does on
-an `AsyncConnection`.
+The connection, its transaction and its lifetime are the caller's: there is no
+`begin()` or `commit()` here, because `AsyncConnection` already has them.
 """
 
 from __future__ import annotations
 
 import contextvars
 from collections.abc import Sequence
-from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncResult, AsyncScalarResult
 
 from . import result as _result
-from .errors import ConfigurationError, EngineStateError, StatementError, UnsupportedError
-from .query import CoreQuery, _one_row, _require_rows, _returns_rows, _statement
+from .errors import ConfigurationError, StatementError
+from .query import CoreQuery, _one_row, _require_rows, _returns_rows
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -37,130 +36,32 @@ R2 = TypeVar("R2")
 R3 = TypeVar("R3")
 R4 = TypeVar("R4")
 
-# The innermost active Connection for the current task.
-_ACTIVE: contextvars.ContextVar[Connection | None] = contextvars.ContextVar(
-    "rowform_active_connection", default=None
-)
-
-
-def active_connection() -> Connection | None:
-    """The innermost `Connection` scope open in this task, or None."""
-    return _ACTIVE.get()
-
 
 class Connection:
-    """A checked-out connection. See the module docstring for the two tracks."""
+    """rowform over `sa_connection`, an `AsyncConnection` from the engine `engine`
+    wraps (or an `execution_options()` copy of it): `Connection(db, await
+    session.connection())` reads inside a session's transaction. Flush the session
+    first; nothing here autoflushes.
+    """
 
-    __slots__ = (
-        "_defers_txn",
-        "_engine",
-        "_native",
-        "_outer",
-        "_owns",
-        "_pipelined",
-        "_token",
-        "connection",
-        "sa_connection",
-    )
+    __slots__ = ("_engine", "sa_connection")
 
-    def __init__(
-        self,
-        engine: Any,
-        sa_connection: AsyncConnection,
-        dbapi_connection: Any,
-        *,
-        owns: bool = True,
-    ):
+    def __init__(self, engine: Any, sa_connection: AsyncConnection):
+        # Same pool: the connection fires the cursor events the engine listens on.
+        if sa_connection.engine.sync_engine.pool is not engine.sa_engine.sync_engine.pool:
+            raise ConfigurationError(
+                f"that connection is not from this rf.Engine's engine "
+                f"({engine.sa_engine.url!r}); wrap the engine it came from"
+            )
         self._engine = engine
-        self._pipelined = False
-        self._defers_txn = engine.driver.defers_transaction
-        #: SQLAlchemy's connection — what owns the transaction.
+        #: SQLAlchemy's connection; its transaction is the caller's.
         self.sa_connection = sa_connection
-        #: The driver connection under it — what statements actually run on.
-        self.connection = dbapi_connection.driver_connection
-        # What the driver's methods take for it (`Driver.native`).
-        self._native = engine.driver.native(dbapi_connection)
-        # False when bound to somebody else's connection: rowform neither opens nor ends one.
-        self._owns = owns
-        self._token: Any = None
-        #: The scope this one was opened inside, for `_reject_if_in_transaction`.
-        self._outer: Connection | None = None
-
-    # --- scope bookkeeping ---------------------------------------------------
-
-    def _enter(self) -> None:
-        self._outer = _ACTIVE.get()
-        self._token = _ACTIVE.set(self)
-
-    def _exit(self) -> None:
-        if self._token is not None:
-            _ACTIVE.reset(self._token)
-            self._token = None
 
     def _options(self) -> Any:
-        """The connection's execution options, read per statement: the caller of a
-        bound scope can change them on its own handle at any time.
+        """The connection's execution options, read per COPY: the caller can change
+        them on its own handle at any time.
         """
         return self.sa_connection.sync_connection.get_execution_options()  # pyright: ignore[reportOptionalMemberAccess]
-
-    async def _autobegin(self) -> None:
-        """For the work rowform does on the driver connection itself (COPY, a
-        pipeline): Core begins for its own statements."""
-        conn = self.sa_connection
-        if self._owns and not conn.in_transaction():
-            await conn.begin()
-        # Not `elif`: a transaction the caller opened (`conn.begin()`, `bind=`) is not
-        # on the asyncpg driver connection until this runs.
-        if self._defers_txn and conn.in_transaction():
-            await self._engine.driver.enter_transaction(conn)
-
-    # --- transactions, unwrapped ---------------------------------------------
-
-    def begin(self) -> Any:
-        """SQLAlchemy's `AsyncTransaction`, not a wrapper around one."""
-        return self.sa_connection.begin()
-
-    def begin_nested(self) -> Any:
-        """A SAVEPOINT, as `AsyncConnection.begin_nested()`."""
-        return self.sa_connection.begin_nested()
-
-    def _refuse_if_bound(self, method: str) -> None:
-        """A bound scope does not own its transaction, so it must not end it — closing
-        it here closed it under the caller's session.
-        """
-        if not self._owns:
-            raise EngineStateError(
-                f"conn.{method}() on a connection rowform did not open; that "
-                f"transaction is the caller's and ending it here would end it "
-                f"under them. Call {method}() on the connection or session you "
-                f"passed to bind=."
-            )
-
-    async def commit(self) -> None:
-        self._refuse_if_bound("commit")
-        await self.sa_connection.commit()
-
-    async def rollback(self) -> None:
-        self._refuse_if_bound("rollback")
-        await self.sa_connection.rollback()
-
-    async def close(self) -> None:
-        self._refuse_if_bound("close")
-        await self.sa_connection.close()
-
-    async def execution_options(self, **options: Any) -> Connection:
-        await self.sa_connection.execution_options(**options)
-        return self
-
-    def in_transaction(self) -> bool:
-        return self.sa_connection.in_transaction()
-
-    def in_nested_transaction(self) -> bool:
-        return self.sa_connection.in_nested_transaction()
-
-    @property
-    def closed(self) -> bool:
-        return self.sa_connection.closed
 
     # --- compatibility track -------------------------------------------------
 
@@ -171,8 +72,6 @@ class Connection:
         `text()`) returns Core's own `Result`.
         """
         engine = self._engine
-        if self._pipelined and _returns_rows(_statement(statement)):
-            self._refuse_rows_in_pipeline()
         if isinstance(parameters, (list, tuple)):
             if params:
                 raise StatementError(
@@ -180,8 +79,6 @@ class Connection:
                     "each set is its own, so there is nothing for them to merge into. "
                     f"Put {', '.join(sorted(params))} in every dict instead."
                 )
-            if not parameters:
-                return _result.no_rows()
         else:
             parameters = {**(parameters or {}), **params} or None
         result, run, statement = await engine._execute(self.sa_connection, statement, parameters)
@@ -211,8 +108,6 @@ class Connection:
         if chunk < 1:
             raise ConfigurationError(f"chunk must be at least 1, got {chunk}")
         statement = _require_rows(statement)
-        if self._pipelined:
-            self._refuse_rows_in_pipeline()
         bound = {**(parameters or {}), **params} or None
         result, run, statement = await engine._execute(
             self.sa_connection, statement, bound, stream=chunk
@@ -243,18 +138,6 @@ class Connection:
     ) -> AsyncScalarResult[Any]:
         return (await self.stream(statement, parameters, chunk=chunk, **params)).scalars()
 
-    async def exec_driver_sql(self, sql: str, parameters: Any = None) -> Result[Any]:
-        """A literal string, as `AsyncConnection.exec_driver_sql`."""
-        engine = self._engine
-        run = _Run(engine)
-        token = _RUNNING.set(run)
-        try:
-            result = await self.sa_connection.exec_driver_sql(sql, parameters)
-        finally:
-            _RUNNING.reset(token)
-        engine._observe(run, None, result)
-        return result
-
     # --- hot track -----------------------------------------------------------
 
     @overload
@@ -283,8 +166,6 @@ class Connection:
         """Hydrated rows, with no `Result` and no `Row` between them and you. One
         selected entity yields that entity; two or more yield a tuple (`planner.py`).
         """
-        if self._pipelined:
-            self._refuse_rows_in_pipeline()
         return await self._engine._fetch(self.sa_connection, _require_rows(statement), params)
 
     @overload
@@ -351,19 +232,11 @@ class Connection:
     async def _fetch_iter(
         self, statement: Any, chunk: int, params: dict[str, Any]
     ) -> AsyncIterator[Any]:
-        if self._pipelined:
-            self._refuse_rows_in_pipeline()
         async with aclosing(
             self._engine._iterate(statement, chunk, params, self.sa_connection)
         ) as rows:
             async for row in rows:
                 yield row
-
-    async def execute_many(self, statement: Any, params: Sequence[dict[str, Any]]) -> Any:
-        """Core's executemany: one statement, many parameter sets. Its rowcount."""
-        if not params:
-            return None
-        return (await self.execute(statement, list(params))).rowcount  # pyright: ignore[reportAttributeAccessIssue]
 
     # --- extensions ----------------------------------------------------------
 
@@ -374,55 +247,39 @@ class Connection:
         *,
         columns: Sequence[str] | None = None,
     ) -> int:
-        """Bulk-load through the server's COPY path, on this connection."""
-        await self._autobegin()
-        return await self._engine._copy_in(self._native, table, rows, columns, self._options())
-
-    def pipeline(self) -> AbstractAsyncContextManager[Any]:
-        """psycopg's pipeline mode: statements go out without waiting for each result.
-        Worth it only when the round trip is the cost. A statement's result is not
-        available until the pipeline synchronises, and an error raises there rather
-        than at the statement; it is wrapped like any other, with no `statement` since
-        the driver cannot say which one failed. Other drivers raise `UnsupportedError`.
+        """Bulk-load through the server's COPY path, in this connection's transaction,
+        begun here if it has none, as Core begins one for a statement.
         """
-        return self._wrapped(self._engine.driver.pipeline(self._native))
-
-    @asynccontextmanager
-    async def _wrapped(self, pipeline: Any) -> AsyncIterator[Any]:
         engine = self._engine
+        conn = self.sa_connection
+        if not conn.in_transaction():
+            await conn.begin()
+        if engine.driver.defers_transaction:
+            await engine.driver.enter_transaction(conn)
+        dbapi_connection = (await conn.get_raw_connection()).dbapi_connection
+        native = engine.driver.native(dbapi_connection)
         try:
-            async with pipeline as entered:
-                self._pipelined = True
-                try:
-                    yield entered
-                finally:
-                    self._pipelined = False
-        except engine.driver.errors as err:
-            raise engine._wrap(err, None)
-
-    def _refuse_rows_in_pipeline(self) -> None:
-        raise UnsupportedError(
-            "a statement that returns rows cannot run inside a pipeline: Core reads "
-            "its result as it executes, and a pipelined statement has none until the "
-            "pipeline synchronises. Read after the `async with conn.pipeline()` block."
-        )
+            return await engine._copy_in(native, table, rows, columns, self._options())
+        except Exception as err:
+            # Core never sees COPY's error, so it cannot invalidate a dead connection.
+            if engine._is_disconnect(err, dbapi_connection):
+                await conn.invalidate()
+            raise
 
     def __repr__(self) -> str:
-        state = "bound" if not self._owns else "open"
-        return f"<{type(self).__name__} {state}>"
+        return f"<{type(self).__name__} {self.sa_connection!r}>"
 
 
 class _Run:
     """One rowform statement going through Core, as its cursor events see it."""
 
-    __slots__ = ("around", "engine", "start", "statements")
+    __slots__ = ("engine", "start", "statements")
 
     def __init__(self, engine: Any):
         self.engine = engine
         #: `[sql, seconds]` per statement Core sent for this execute.
         self.statements: list[list[Any]] = []
         self.start = 0.0
-        self.around: Any = None
 
 
 #: The rowform statement this task is running, for the engine's cursor events.

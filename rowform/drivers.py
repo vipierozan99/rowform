@@ -1,6 +1,6 @@
 """What differs between drivers once SQLAlchemy owns the pool, the transaction and
 every statement: the sqlite setup SQLAlchemy documents, interrupting a cancelled
-sqlite statement, COPY, and psycopg's pipeline mode.
+sqlite statement, and COPY.
 
 Nothing here opens a connection; each method takes `native()` of the connection
 SQLAlchemy checked out, and the dialect is the wrapping engine's own.
@@ -60,7 +60,7 @@ class Driver(ABC):
 
     @cached_property
     def errors(self) -> tuple[type[Exception], ...]:
-        """What `copy_in` and a pipeline raise for a server or connection error;
+        """What `copy_in` raises for a server or connection error;
         `translate()` turns each into the DBAPI exception SQLAlchemy's adapter would
         have raised.
         """
@@ -84,17 +84,8 @@ class Driver(ABC):
         `schema_translate_map`. Default: refused; only postgres has one."""
         raise UnsupportedError(
             f"{self.dialect.driver} has no COPY path — that is a postgres feature. "
-            f"Use execute_many() instead."
+            f"Use execute() with a list of parameter dicts instead."
         )
-
-    def pipeline(self, conn: Any) -> Any:
-        """Per-driver pipeline mode. Default: refused; only psycopg has one."""
-        raise UnsupportedError(
-            f"{self.dialect.driver} has no pipeline mode. psycopg3 is the only "
-            f"driver here that implements one; asyncpg has no such API, and "
-            f"sqlite is a local file with no round trip to hide."
-        )
-
 
 class SqliteDriver(Driver):
     """aiosqlite."""
@@ -155,8 +146,8 @@ class AsyncpgDriver(Driver):
         """Start the asyncpg transaction SQLAlchemy's `begin()` only promised.
 
         SQLAlchemy's adapter starts it lazily on the first statement through its own
-        cursor, and COPY does not go through one — so without this a COPY that opens
-        a scope would not be inside it.
+        cursor, and COPY does not go through one — so without this a COPY first in its
+        transaction would not be inside it.
         Driving the adapter's private `_transaction`/`_start_transaction` keeps its
         `commit()`/`rollback()` in charge of ending it.
         """
@@ -207,18 +198,6 @@ class PsycopgDriver(Driver):
             for record in records:
                 await copy.write_row(record)
         return len(records)
-
-    def pipeline(self, conn: Any) -> Any:
-        """psycopg's pipeline mode; needs libpq 14+, so it is checked rather than assumed."""
-        import psycopg
-
-        supported = getattr(getattr(psycopg, "capabilities", None), "has_pipeline", None)
-        available = supported() if supported is not None else psycopg.Pipeline.is_supported()
-        if not available:
-            raise UnsupportedError(
-                "this psycopg build has no pipeline mode; it needs libpq 14 or newer"
-            )
-        return conn.pipeline()
 
 
 #: Keyed by `dialect.driver`, the name after the `+` in the URL.

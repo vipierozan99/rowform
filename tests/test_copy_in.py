@@ -1,11 +1,11 @@
-"""`copy_in` loads the same rows `execute_many` would.
+"""`copy_in` loads the same rows an executemany `execute()` would.
 
 COPY bypasses the statement path, and with it the bind processors that turn a
 `Decimal`, `datetime`, `Enum`, `UUID` or `dict` into what the driver sends. That
 is the same class of mistake as docs/BENCHMARKS.md, lesson 11, in the other
 direction: values that look plausible and are not what came in.
 
-So `execute_many` is the oracle. Both paths load the same rows into the same
+So `execute()` with a list of rows is the oracle. Both paths load the same rows into the same
 table, and what comes back has to match field for field and type for type — over
 the `Wide` model, which exists precisely because it holds one column per type
 whose driver representation differs from its Python one.
@@ -24,11 +24,11 @@ def wide_rows(count: int, start: int) -> list[dict]:
     return [{**WIDE_ROW, "id": start + i} for i in range(count)]
 
 
-class TestItMatchesExecuteMany:
+class TestItMatchesExecutemany:
     async def test_every_type_round_trips_identically(self, pg_engine):
         """The load-bearing test: two paths, one oracle, all types."""
         await pg_engine.execute(sa.delete(Wide.__table__))
-        await pg_engine.execute_many(sa.insert(Wide.__table__), wide_rows(3, 100))
+        await pg_engine.execute(sa.insert(Wide.__table__), wide_rows(3, 100))
         via_insert = await pg_engine.fetch_all(sa.select(Wide).order_by(Wide.id))
 
         await pg_engine.execute(sa.delete(Wide.__table__))
@@ -74,21 +74,12 @@ class TestItMatchesExecuteMany:
 
 class TestWhatItRefuses:
     async def test_sqlite_says_what_to_use_instead(self, sqlite_engine):
-        with pytest.raises(rowform.UnsupportedError, match="execute_many"):
+        with pytest.raises(rowform.UnsupportedError, match=r"execute\(\) with a list"):
             await sqlite_engine.copy_in(Author.__table__, [{"id": 1, "name": "a", "active": True}])
 
     async def test_a_missing_column_in_a_row_is_loud(self, pg_engine):
         with pytest.raises(KeyError):
             await pg_engine.copy_in(Author.__table__, [{"id": 1}], columns=["id", "name"])
-
-    async def test_it_is_refused_inside_a_transaction(self, pg_engine):
-        """It would take a different pooled connection and commit on its own, so a
-        rollback of the surrounding block would leave the loaded rows behind —
-        the same reason `fetch_all` is refused there."""
-        async with pg_engine.begin():
-            with pytest.raises(rowform.EngineStateError, match="copy_in"):
-                await pg_engine.copy_in(Wide.__table__, wide_rows(1, 400))
-
 
 class TestSchemaQualification:
     """A table with no explicit schema must resolve through `search_path`, and both
@@ -107,17 +98,17 @@ class TestSchemaQualification:
         Which one a copy lands in is then a question with a wrong answer, which is
         what makes the search_path behaviour testable at all.
         """
-        async with engine_at(pg_url(pg_dsn)) as db, db.acquire() as conn:
-            await conn.execute("CREATE SCHEMA IF NOT EXISTS tenant_a")
+        async with engine_at(pg_url(pg_dsn)) as db, db.sa_engine.begin() as conn:
+            await conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS tenant_a")
             for schema in ("tenant_a", "public"):
-                await conn.execute(f"DROP TABLE IF EXISTS {schema}.copy_target")
-                await conn.execute(
+                await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {schema}.copy_target")
+                await conn.exec_driver_sql(
                     f"CREATE TABLE {schema}.copy_target (id int primary key, name text)"
                 )
         yield
-        async with engine_at(pg_url(pg_dsn)) as db, db.acquire() as conn:
+        async with engine_at(pg_url(pg_dsn)) as db, db.sa_engine.begin() as conn:
             for schema in ("tenant_a", "public"):
-                await conn.execute(f"DROP TABLE IF EXISTS {schema}.copy_target")
+                await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {schema}.copy_target")
 
     @staticmethod
     def _unqualified() -> sa.Table:
@@ -149,10 +140,10 @@ class TestSchemaQualification:
         async with self._tenant_scoped(pg_dsn, driver) as db:
             await db.copy_in(table, [{"id": 1, "name": driver}])
 
-        async with engine_at(pg_url(pg_dsn)) as check, check.acquire() as conn:
-            tenant = await conn.fetch("SELECT name FROM tenant_a.copy_target")
-            public = await conn.fetch("SELECT name FROM public.copy_target")
-        assert [r["name"] for r in tenant] == [driver], "did not follow search_path"
+        async with engine_at(pg_url(pg_dsn)) as check, check.sa_engine.connect() as conn:
+            tenant = (await conn.exec_driver_sql("SELECT name FROM tenant_a.copy_target")).all()
+            public = (await conn.exec_driver_sql("SELECT name FROM public.copy_target")).all()
+        assert [r.name for r in tenant] == [driver], "did not follow search_path"
         assert public == [], "landed in public despite the search_path"
 
     @pytest.mark.parametrize("driver", ["asyncpg", "psycopg"])
@@ -179,7 +170,7 @@ class TestBothPostgresDrivers:
         async with engine_at(pg_url(pg_dsn, engine_factory)) as db:
             await seed(db)
             await db.execute(sa.delete(Wide.__table__))
-            await db.execute_many(sa.insert(Wide.__table__), wide_rows(2, 500))
+            await db.execute(sa.insert(Wide.__table__), wide_rows(2, 500))
             expected = await db.fetch_all(sa.select(Wide).order_by(Wide.id))
 
             await db.execute(sa.delete(Wide.__table__))

@@ -3,8 +3,8 @@
 SQLAlchemy owns the pool, the transactions, the schema and every statement:
 rowform executes through `AsyncConnection`, as Core code does, and builds
 dataclasses from the rows Core has decoded. That is what lets a read run inside a
-caller's own session transaction (`connect(bind=...)`). rowform never opens or
-disposes the engine.
+caller's own transaction, on the `AsyncConnection` it opened (`rf.Connection`).
+rowform never opens or disposes the engine.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sys
 import warnings
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
-from contextlib import AbstractContextManager, aclosing, asynccontextmanager, nullcontext
+from contextlib import aclosing, asynccontextmanager
 from time import perf_counter
 from typing import Any, TypeVar, overload
 
@@ -26,30 +26,18 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncResult
 
 from .compile import compile_hydrator
-from .connection import _ACTIVE, _RUNNING, Connection, _partitions, _Run
+from .connection import _RUNNING, Connection, _partitions, _Run
 from .drivers import Driver, driver_for
-from .errors import (
-    ConfigurationError,
-    EngineStateError,
-    UncacheableStatementWarning,
-)
+from .errors import ConfigurationError, UncacheableStatementWarning
 from .planner import models_selected, plan
 from .query import CoreQuery, _one_row, _require_rows, _statement
 from .result import keys_for
-from .verify import verify
 
 #: Called after every statement with the SQL, the round-trip seconds, the row
 #: count (`None` for a statement that returns none, or for each of several statements
 #: one execute sent), and what Core's statement cache did, in its `CacheStats`
 #: (`None` for a COPY).
 Observer = Callable[[str, float, "int | None", "CacheStats | None"], None]
-
-#: Called with the SQL of every statement Core sends; the context manager it returns
-#: is entered before the cursor executes and exited when it returns or raises. For a
-#: tracing span; never held across a yield.
-Around = Callable[[str], AbstractContextManager[Any]]
-
-_NO_AROUND = nullcontext()
 
 
 # One type variable per selected entity: `Select` is parameterised by a tuple.
@@ -67,8 +55,6 @@ class Engine:
         engine: AsyncEngine,
         *,
         observer: Observer | None = None,
-        around: Around | None = None,
-        verify_cache: bool = False,
     ):
         if not isinstance(engine, AsyncEngine):
             raise ConfigurationError(
@@ -87,11 +73,6 @@ class Engine:
         #: Reassignable at any time; `None` disables it. Exceptions it raises are
         #: not caught — it runs on the caller's path.
         self.observer = observer
-        #: Reassignable like `observer`; see `Around`.
-        self.around = around
-        #: For a test suite: every cache hit is compared with a fresh compile of
-        #: the statement that hit (`verify.py`).
-        self._verify = verify_cache
         # Keyed by Core's compiled statement, so a shape goes when Core evicts it.
         self._plans: weakref.WeakKeyDictionary[Any, dict[Any, _Shape]] = weakref.WeakKeyDictionary()
         sync = engine.sync_engine
@@ -169,10 +150,9 @@ class Engine:
         The statement decides the row: one selected entity yields that entity
         (`select(User)` -> `User`, `select(User.name)` -> `str`); two or more yield a
         tuple. The overloads say the same by arity, which is the most a checker can
-        tell; past four entities the row is `Any`. A one-shot runs in a scope of its
+        tell; past four entities the row is `Any`. A one-shot runs on a connection of its
         own, committed if it writes.
         """
-        self._reject_if_in_transaction("fetch_all")
         statement = _require_rows(statement)
         async with self._oneshot(statement) as sa_conn:
             return await self._fetch(sa_conn, statement, params)
@@ -212,14 +192,13 @@ class Engine:
         The connection is held for the whole iteration; leaving the `async for` early
         closes the cursor.
         """
-        self._reject_if_in_transaction("fetch_iter")
         return self._iterate(statement, chunk, params, None)
 
     async def _iterate(
         self, statement: Any, chunk: int, params: dict[str, Any], sa_conn: Any
     ) -> AsyncGenerator[Any, None]:
         """Shared by `Engine.fetch_iter` and `Connection.fetch_iter`; no `sa_conn`
-        means a scope of its own."""
+        means a connection of its own."""
         if chunk < 1:
             raise ConfigurationError(f"chunk must be at least 1, got {chunk}")
         statement = _require_rows(statement)
@@ -282,7 +261,6 @@ class Engine:
         Narrowed to `LIMIT 1` where that is safe (`_one_row`). For one column of the
         row, narrow the statement with `with_only_columns` instead.
         """
-        self._reject_if_in_transaction("fetch_one")
         statement = _require_rows(_one_row(statement))
         async with self._oneshot(statement) as sa_conn:
             rows = await self._fetch(sa_conn, statement, params)
@@ -291,35 +269,22 @@ class Engine:
     # --- writes -------------------------------------------------------------
 
     async def execute(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
-        """Run a statement in a scope of its own and return a SQLAlchemy `Result`.
+        """Run a statement on a connection of its own and return a SQLAlchemy `Result`.
         Anything but a SELECT is committed, an executemany too.
         """
-        self._reject_if_in_transaction("execute")
-        return await self._execute_scoped(statement, parameters, params)
-
-    async def _execute_scoped(self, statement: Any, parameters: Any, params: dict[str, Any]) -> Any:
-        """`execute()` past the in-transaction guard, so `scalar()`/`scalars()` share it."""
         commit = isinstance(parameters, (list, tuple)) or not getattr(
             _statement(statement), "is_select", False
         )
-        async with self._scope(commit=commit) as conn:
-            return await conn.execute(statement, parameters, **params)
+        async with self.sa_engine.begin() if commit else self.sa_engine.connect() as sa_conn:
+            return await Connection(self, sa_conn).execute(statement, parameters, **params)
 
     async def scalar(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
-        """`execute(...).scalar()`, in a scope of its own."""
-        self._reject_if_in_transaction("scalar")
-        return (await self._execute_scoped(statement, parameters, params)).scalar()
+        """`execute(...).scalar()`, on a connection of its own."""
+        return (await self.execute(statement, parameters, **params)).scalar()
 
     async def scalars(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
-        """`execute(...).scalars()`, in a scope of its own; rows are already buffered."""
-        self._reject_if_in_transaction("scalars")
-        return (await self._execute_scoped(statement, parameters, params)).scalars()
-
-    async def execute_many(self, statement: Any, params: Sequence[dict[str, Any]]) -> Any:
-        """One statement, many parameter sets, as Core's executemany."""
-        self._reject_if_in_transaction("execute_many")
-        async with self._scope(commit=True) as conn:
-            return await conn.execute_many(statement, params)
+        """`execute(...).scalars()`, on a connection of its own; rows are already buffered."""
+        return (await self.execute(statement, parameters, **params)).scalars()
 
     async def copy_in(
         self,
@@ -333,11 +298,10 @@ class Engine:
         A load path, not a write path: no RETURNING, no ON CONFLICT. `columns` defaults
         to every column of the table. Values go through the same bind processors a
         parameterised INSERT uses, since COPY bypasses the statement path where those
-        run. Refused inside a scope, as the one-shot reads are.
+        run.
         """
-        self._reject_if_in_transaction("copy_in")
-        async with self._checkout(commit=True) as (_, dbapi_conn):
-            return await self._copy_in(self.driver.native(dbapi_conn), table, rows, columns)
+        async with self.sa_engine.begin() as sa_conn:
+            return await Connection(self, sa_conn).copy_in(table, rows, columns=columns)
 
     async def _copy_in(
         self,
@@ -345,14 +309,12 @@ class Engine:
         table: sa.Table,
         rows: Sequence[dict[str, Any]],
         columns: Sequence[str] | None,
-        options: Any = None,
+        options: Any,
     ) -> int:
         if not rows:
             return 0
-        # COPY is not compiled, so the schema is translated here: `options` are the
-        # connection's, or the engine's for a one-shot, as for a statement.
-        if options is None:
-            options = self.sa_engine.sync_engine.get_execution_options()
+        # COPY is not compiled, so the schema is translated here, from the
+        # connection's execution options as a statement's would be.
         schema_map = options.get("schema_translate_map") or {}
         schema = schema_map.get(table.schema, table.schema)
         names = list(columns) if columns is not None else [c.key for c in table.columns]
@@ -368,52 +330,17 @@ class Engine:
         observer = self.observer
         start = perf_counter() if observer is not None else 0.0
         label = f"COPY {table.name} ({', '.join(names)})"
-        with self._around(label):
-            try:
-                copied = await self.driver.copy_in(
-                    conn, table, schema, [c.name for c in selected], records
-                )
-            except self.driver.errors as err:
-                raise self._wrap(err, label)
+        try:
+            copied = await self.driver.copy_in(
+                conn, table, schema, [c.name for c in selected], records
+            )
+        except self.driver.errors as err:
+            raise self._wrap(err, label)
         if observer is not None:
             observer(label, perf_counter() - start, copied, None)
         return copied
 
-    # --- schema -------------------------------------------------------------
-
-    async def create_all(self, metadata: sa.MetaData) -> None:
-        """Create every table in `metadata`, through SQLAlchemy's own `SchemaGenerator`.
-        `checkfirst=False`: this is bootstrap; point Alembic at the same `metadata` otherwise.
-        """
-        async with self.sa_engine.begin() as conn:
-            await conn.run_sync(metadata.create_all, checkfirst=False)
-
-    async def drop_all(self, metadata: sa.MetaData, *, ignore_missing: bool = True) -> None:
-        """Drop every table in `metadata`; `ignore_missing` is SQLAlchemy's `checkfirst`."""
-        async with self.sa_engine.begin() as conn:
-            await conn.run_sync(metadata.drop_all, checkfirst=ignore_missing)
-
-    # --- connections and transactions ---------------------------------------
-
-    @asynccontextmanager
-    async def _checkout(self, *, commit: bool = False) -> AsyncIterator[tuple[Any, Any]]:
-        """One pooled checkout, as `(sqlalchemy_connection, dbapi_connection)`: the
-        second is SQLAlchemy's adapter, which `driver.native()` turns into what the
-        driver runs on.
-
-        `commit=True` commits on exit, for a one-shot write. Also invalidates a
-        connection a COPY found dead (`_is_disconnect`).
-        """
-        cm = self.sa_engine.begin() if commit else self.sa_engine.connect()
-        async with cm as conn:
-            fairy = await conn.get_raw_connection()
-            dbapi_conn = fairy.dbapi_connection
-            try:
-                yield conn, dbapi_conn
-            except Exception as err:
-                if self._is_disconnect(err, fairy.dbapi_connection):
-                    await conn.invalidate()
-                raise
+    # --- COPY on the driver connection ----------------------------------------
 
     def _is_disconnect(self, err: Exception, dbapi_connection: Any) -> bool:
         """Ask the dialect whether `err` means the connection is dead.
@@ -429,8 +356,8 @@ class Engine:
             err.connection_invalidated = True
         return dead
 
-    def _wrap(self, err: Exception, sql: str | None) -> Exception:
-        """`err`, a COPY or pipeline error from the driver, as the `sa.exc.DBAPIError`
+    def _wrap(self, err: Exception, sql: str) -> Exception:
+        """`err`, a COPY error from the driver, as the `sa.exc.DBAPIError`
         subclass SQLAlchemy's `Connection` would have raised, so `except
         sa.exc.IntegrityError` keeps working. Its `orig` is the DBAPI exception and its
         cause the same, as in SQLAlchemy.
@@ -452,7 +379,7 @@ class Engine:
     async def _oneshot(
         self, statement: Any, *, stream: bool = False
     ) -> AsyncIterator[AsyncConnection]:
-        """A one-shot's own scope: committed unless the statement is a SELECT. A
+        """A one-shot's own connection: committed unless the statement is a SELECT. A
         SELECT fetched whole runs on `_reads`; a stream keeps its transaction, which a
         server-side cursor needs.
         """
@@ -465,139 +392,6 @@ class Engine:
             cm = self._reads.connect()
         async with cm as sa_conn:
             yield sa_conn
-
-    @asynccontextmanager
-    async def acquire(self) -> AsyncIterator[Any]:
-        """Raw driver connection, for anything this engine does not model."""
-        async with self._checkout() as (_, dbapi_conn):
-            yield dbapi_conn.driver_connection
-
-    @asynccontextmanager
-    async def _scope(self, *, commit: bool) -> AsyncIterator[Connection]:
-        """One checkout as a `Connection` that does not autobegin, for the engine's own
-        `execute`-track one-shots.
-        """
-        async with self._checkout(commit=commit) as (sa_conn, dbapi_conn):
-            yield Connection(self, sa_conn, dbapi_conn, owns=False)
-
-    @asynccontextmanager
-    async def connect(
-        self, bind: Any = None, **execution_options: Any
-    ) -> AsyncIterator[Connection]:
-        """A connection scope — `AsyncEngine.connect()`: commit-as-you-go, the first
-        statement autobegins, leaving without `commit()` rolls back.
-
-        `bind=` runs on an `AsyncConnection` or `AsyncSession` somebody else owns:
-        statements see that transaction's uncommitted writes and roll back with it,
-        and rowform neither begins nor ends anything. Flush the session first: rowform
-        reads the connection under it, so a pending `add()` is not yet in the database
-        and nothing here autoflushes it. `execution_options` reach
-        `AsyncConnection.execution_options()`.
-        """
-        if bind is not None:
-            if execution_options:
-                raise ConfigurationError(
-                    "execution_options cannot be set on a connection rowform did not "
-                    "open; configure them where the connection was opened"
-                )
-            sa_conn = await self._resolve(bind)
-            conn = Connection(self, sa_conn, await self._dbapi_connection(sa_conn), owns=False)
-            # Registered even though bound, so `engine.fetch_*` inside is refused.
-            conn._enter()
-            try:
-                yield conn
-            finally:
-                conn._exit()
-            return
-        async with self._checkout() as (sa_conn, dbapi_conn):
-            if execution_options:
-                await sa_conn.execution_options(**execution_options)
-            conn = Connection(self, sa_conn, dbapi_conn)
-            conn._enter()
-            try:
-                yield conn
-            finally:
-                conn._exit()
-
-    @asynccontextmanager
-    async def begin(self, **execution_options: Any) -> AsyncIterator[Connection]:
-        """A connection scope with a transaction open — `AsyncEngine.begin()`: commits on
-        clean exit, rolls back on exception, `conn.begin_nested()` for savepoints.
-        """
-        async with self._checkout() as (sa_conn, dbapi_conn):
-            if execution_options:
-                await sa_conn.execution_options(**execution_options)
-            async with sa_conn.begin():
-                conn = Connection(self, sa_conn, dbapi_conn)
-                conn._enter()
-                try:
-                    yield conn
-                finally:
-                    conn._exit()
-
-    async def _resolve(self, target: Any) -> AsyncConnection:
-        """The `AsyncConnection` behind an `AsyncConnection` or an `AsyncSession`.
-
-        A session binding tables or classes to several engines has no one connection:
-        it is asked for the one to this engine, in its transaction.
-        """
-        if isinstance(target, AsyncConnection):
-            conn = target
-        else:
-            connection = getattr(target, "connection", None)
-            if connection is None:
-                raise ConfigurationError(
-                    f"bind= takes an AsyncConnection or an AsyncSession, got "
-                    f"{type(target).__name__}"
-                )
-            binds = getattr(target, "binds", None)
-            if binds:
-                conn = await connection(bind_arguments={"bind": self._bind_in(target, binds)})
-            else:
-                conn = await connection()
-        driver = conn.engine.dialect.driver
-        if driver != self.dialect.driver:
-            raise ConfigurationError(
-                f"this engine compiles for {self.dialect.driver} and that connection "
-                f"is {driver}; the compiled SQL would use the wrong paramstyle. Use "
-                f"an rf.Engine wrapping that connection's own engine."
-            )
-        return conn
-
-    def _bind_in(self, session: Any, binds: dict[Any, Any]) -> Any:
-        """The session's own bind for this engine: an engine, or a connection it was
-        given, as SQLAlchemy's sync session takes it."""
-        mine = self.sa_engine.sync_engine
-        for bind in [getattr(session.sync_session, "bind", None), *binds.values()]:
-            if bind is None:
-                continue
-            sync = bind.sync_connection if isinstance(bind, AsyncConnection) else bind
-            sync = getattr(sync, "sync_engine", sync)
-            if getattr(sync, "engine", sync) is mine:
-                return sync
-        raise ConfigurationError(
-            f"that session is not bound to this rf.Engine's engine ({self.sa_engine.url!r}); "
-            f"wrap the engine the session binds these tables to"
-        )
-
-    @staticmethod
-    async def _dbapi_connection(conn: AsyncConnection) -> Any:
-        return (await conn.get_raw_connection()).dbapi_connection
-
-    def _reject_if_in_transaction(self, method: str) -> None:
-        """Inside `connect()`/`begin()` a one-shot would take a *different* pooled
-        connection and miss the scope's uncommitted state; fail loudly instead.
-        """
-        # Walk the whole stack: another engine's scope may be innermost.
-        active = _ACTIVE.get()
-        while active is not None and active._engine is not self:
-            active = active._outer
-        if active is not None:
-            raise EngineStateError(
-                f"engine.{method}() was called inside connect()/begin(); it would run "
-                f"on a different pooled connection and miss the scope's uncommitted "
-                f"state. Use conn.{method}() instead."
-            )
 
     # --- shared plumbing ----------------------------------------------------
 
@@ -646,8 +440,6 @@ class Engine:
         shape = per.get(models)
         if shape is None:
             shape = per[models] = _Shape(statement, compiled, list(result.keys()))
-        elif self._verify and _context(result).cache_hit is CacheStats.CACHE_HIT:
-            verify(compiled, shape.plan, statement)
         return shape
 
     def _before(self, conn, cursor, statement, parameters, context, executemany) -> None:
@@ -655,10 +447,6 @@ class Engine:
         if run is None or run.engine is not self:
             return
         run.statements.append([statement, 0.0])
-        around = self.around
-        if around is not None:
-            run.around = around(statement)
-            run.around.__enter__()
         run.start = perf_counter()
 
     def _after(self, conn, cursor, statement, parameters, context, executemany) -> None:
@@ -666,9 +454,6 @@ class Engine:
         if run is None or run.engine is not self:
             return
         run.statements[-1][1] = perf_counter() - run.start
-        if run.around is not None:
-            around, run.around = run.around, None
-            around.__exit__(None, None, None)
 
     def _error(self, context: Any) -> None:
         run = _RUNNING.get()
@@ -679,16 +464,6 @@ class Engine:
             dbapi_connection = context.connection.connection.dbapi_connection
             execution = context.execution_context
             self.driver.on_cancelled(dbapi_connection, execution and execution.cursor)
-        if run.around is None:
-            return
-        around, run.around = run.around, None
-        # The exception as the caller will see it, once Core has wrapped it.
-        err = context.sqlalchemy_exception or context.original_exception
-        around.__exit__(type(err), err, err.__traceback__)
-
-    def _around(self, sql: str) -> AbstractContextManager[Any]:
-        around = self.around
-        return _NO_AROUND if around is None else around(sql)
 
     def _observe(self, run: _Run, rows: int | None, result: Any) -> None:
         """Hand each statement Core sent to the observer: the driver's time, from

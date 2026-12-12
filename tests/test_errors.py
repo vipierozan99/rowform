@@ -13,11 +13,9 @@ asserts `TypeError` at each of them; here they are re-asserted as
 
 from __future__ import annotations
 
-import inspect
-
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Base, engine_at, sqlite_url
+from conftest import Author
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import Mapped
 
@@ -33,7 +31,6 @@ def test_every_error_is_catchable_as_one_base():
         rowform.UnsupportedError,
         rowform.StatementError,
         rowform.PlanError,
-        rowform.EngineStateError,
     ):
         assert issubclass(cls, rowform.RowformError)
 
@@ -47,7 +44,6 @@ def test_every_error_is_catchable_as_one_base():
         (rowform.UnsupportedError, NotImplementedError),
         (rowform.StatementError, ValueError),
         (rowform.PlanError, ValueError),
-        (rowform.EngineStateError, RuntimeError),
     ],
 )
 def test_each_error_keeps_the_builtin_it_replaced(cls, legacy):
@@ -183,63 +179,6 @@ class TestPlanError:
 # --------------------------------------------------------------------------
 # Engine state
 # --------------------------------------------------------------------------
-
-
-class TestEngineStateError:
-    async def test_engine_read_inside_a_transaction(self, engine):
-        async with engine.begin():
-            with pytest.raises(rowform.EngineStateError, match="different pooled connection"):
-                await engine.fetch_all(sa.select(Author))
-
-    @pytest.mark.parametrize("method", ["fetch_all", "fetch_one", "scalar", "scalars"])
-    async def test_it_names_the_method_that_was_called(self, engine, method):
-        """The message ends "Use conn.X() instead", so X has to be the method the
-        caller reached for. `fetch_one` routed through `fetch_all` and inherited
-        its name, telling the caller to fix a call they had not made; `scalar` and
-        `scalars` must likewise name themselves rather than `execute` (F11)."""
-        async with engine.begin():
-            with pytest.raises(rowform.EngineStateError, match=f"conn\\.{method}"):
-                await getattr(engine, method)(sa.select(Author))
-
-    @pytest.mark.parametrize("method", ["execute", "execute_many", "fetch_iter"])
-    async def test_so_do_the_one_shots_that_take_other_arguments(self, engine, method):
-        insert = sa.insert(Author.__table__)
-        calls = {
-            "execute": lambda: engine.execute(sa.select(Author)),
-            "execute_many": lambda: engine.execute_many(insert, [{"id": 9, "name": "x"}]),
-            "fetch_iter": lambda: engine.fetch_iter(sa.select(Author)),
-        }
-        async with engine.begin():
-            with pytest.raises(rowform.EngineStateError, match=f"conn\\.{method}\\("):
-                called = calls[method]()
-                if inspect.isawaitable(called):
-                    await called
-
-    async def test_it_looks_past_an_inner_scope_on_another_engine(
-        self, sqlite_engine, tmp_path
-    ):
-        """The guard reads a ContextVar, and only the innermost scope is in it.
-
-        Two engines nest — a service reading from a second database inside its
-        own transaction — and the outer engine's read is still the mistake the
-        guard exists for: a second connection from *its* pool, missing its own
-        uncommitted writes. Seeing only the innermost scope let it through.
-        """
-        async with engine_at(sqlite_url(str(tmp_path / "other.sqlite3"))) as other:
-            await other.create_all(Base.metadata)
-            async with sqlite_engine.begin(), other.begin():
-                with pytest.raises(
-                    rowform.EngineStateError, match="different pooled connection"
-                ):
-                    await sqlite_engine.fetch_all(sa.select(Author))
-
-    async def test_an_unrelated_engine_is_still_allowed(self, sqlite_engine, tmp_path):
-        """The walk must not become "any scope anywhere". An engine with no scope
-        of its own on the stack has nothing to miss."""
-        async with engine_at(sqlite_url(str(tmp_path / "other.sqlite3"))) as other:
-            await other.create_all(Base.metadata)
-            async with sqlite_engine.begin():
-                assert await other.fetch_all(sa.select(Author)) == []
 
 
 # --------------------------------------------------------------------------
