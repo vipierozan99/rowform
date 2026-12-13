@@ -58,7 +58,9 @@ transaction.
 ## Reading
 
 The statement decides the row shape: one selected entity is that entity, two or
-more are a tuple in select order, an outer join with no match is `None`.
+more are a tuple in select order, an outer join with no match is `None`. "No match"
+is a NULL primary key, as in the ORM, because a column type may decode NULL to a
+value; a model with no key needs every column NULL.
 
 ```python
 await db.fetch_all(sa.select(User))                     # list[User]

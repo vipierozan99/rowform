@@ -57,9 +57,11 @@ def compile_hydrator(plan: Plan, width: int) -> Any:
 
         indent = "        "
         if nullable:
-            # Reached through an OUTER join: all-NULL means "no match" -> None. A row
-            # whose columns are all genuinely NULL also becomes None.
-            lines.append(f"{indent}if {' is None and '.join(mine)} is None:")
+            # Reached through an OUTER join: a NULL key means "no match" -> None, as in
+            # the ORM. Not every column: Core has decoded them, and a type may decode
+            # NULL to a value. A model with no key falls back to all of its columns.
+            key = [var for var, (_, column) in zip(mine, pairs) if column.primary_key]
+            lines.append(f"{indent}if {' is None and '.join(key or mine)} is None:")
             lines.append(f"{indent}    {target} = None")
             lines.append(f"{indent}else:")
             indent += "    "
