@@ -15,11 +15,12 @@ In order:
    universe with its own engine, pool or vocabulary.
 3. **Values equal SQLAlchemy's.** Every column decodes through its own
    `result_processor`; the suite uses Core as the oracle over generated statements.
-4. **Cost ≈ Core.** The benchmarks defend *not slower than Core's result layer,
-   2–5x faster than the ORM*. They do not claim rowform is faster than Core: a
-   plain dataclass constructor is as fast as the generated hydrator, and the
-   result layer is a few percent of a read. Do not add code whose only
-   justification is a row-layer speedup.
+4. **Cost = Core's plus hydration.** rowform executes through Core, so a read
+   costs Core's and then building dataclasses from Core's rows. The benchmarks
+   defend *within a few percent of `rowform (via Core)`, Core's rows into a plain
+   dataclass constructor, and several times faster than the ORM at bulk*. They do
+   not claim rowform is as fast as Core. Do not add code whose only justification
+   is a row-layer speedup.
 
 Where a goal conflicts with a lower-numbered one, the lower number wins and the
 trade is stated, not made silently.
