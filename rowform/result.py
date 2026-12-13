@@ -128,12 +128,18 @@ def chunked_result(
     """
 
     def sync_chunks(size: int | None) -> Iterator[list[Any]]:
+        # Called now, not on first read: `make_chunks` learns at once that a new
+        # `yield_per` has replaced the generator before it.
         iterator = make_chunks(size)
-        while True:
-            try:
-                yield _as_rows(plan, await_only(iterator.__anext__()))
-            except StopAsyncIteration:
-                return
+
+        def rows() -> Iterator[list[Any]]:
+            while True:
+                try:
+                    yield _as_rows(plan, await_only(iterator.__anext__()))
+                except StopAsyncIteration:
+                    return
+
+        return rows()
 
     return ChunkedIteratorResult(
         metadata,
