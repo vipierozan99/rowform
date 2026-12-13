@@ -365,6 +365,45 @@ class TestStatementMatrix:
         rows = await engine.fetch_all(statement())
         assert [(a.name, b is None) for a, b in rows][-1] == ("dan", True)
 
+    async def test_an_outer_match_is_decided_by_the_key_not_by_decoded_nulls(self):
+        """Core decodes the row before rowform sees it, and a type may decode NULL to
+        a value; the key of a missing match is NULL whatever its other columns say."""
+
+        class Defaulted(sa.types.TypeDecorator[str]):
+            impl = sa.String
+            cache_ok = True
+
+            def process_result_value(self, value, dialect):
+                return "<missing>" if value is None else value
+
+        class Local(rf.Base):
+            metadata = sa.MetaData()
+
+        class Parent(Local):
+            __tablename__ = "parent"
+            id: Mapped[int] = rf.mapped_column(primary_key=True)
+
+        class Child(Local):
+            __tablename__ = "child"
+            id: Mapped[int] = rf.mapped_column(primary_key=True)
+            parent_id: Mapped[int] = rf.mapped_column(sa.ForeignKey("parent.id"))
+            note: Mapped[str] = rf.mapped_column(Defaulted(), nullable=True)
+
+        db = rf.Engine(create_async_engine("sqlite+aiosqlite://"))
+        try:
+            async with db.begin() as conn:
+                await conn.sa_connection.run_sync(Local.metadata.create_all)
+                await conn.execute(sa.insert(Parent.__table__), [{"id": 1}, {"id": 2}])
+                await conn.execute(
+                    sa.insert(Child.__table__), [{"id": 10, "parent_id": 1, "note": None}]
+                )
+            statement = sa.select(Parent, Child).outerjoin(Child).order_by(Parent.id)
+            [(_, child), (_, missing)] = await db.fetch_all(statement)
+        finally:
+            await db.sa_engine.dispose()
+        assert (child.id, child.note) == (10, "<missing>")
+        assert missing is None
+
     async def test_group_by_and_having(self, engine):
         rows = await engine.fetch_all(
             sa.select(Author.name, sa.func.count(Book.id))

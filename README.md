@@ -79,7 +79,8 @@ async for user in db.fetch_iter(sa.select(User), chunk=500):           # a serve
     ...
 ```
 
-An `outerjoin` with no match yields `None` for that slot. `rf.alias(User, "mgr")`
+An `outerjoin` with no match yields `None` for that slot: its primary key came
+back NULL (every column, for a model with no key). `rf.alias(User, "mgr")`
 is the self-join alias; `rf.alias(User, of=subquery)` says a subquery's rows are
 `User`s.
 

@@ -73,13 +73,72 @@ class TestOuterJoins:
 
     def test_an_inner_joined_entity_is_not_null_checked(self):
         _, hydrate = build(sa.select(Author, Book).join(Book))
-        assert " is None and " not in hydrate.__source__
+        assert " is None" not in hydrate.__source__
 
-    def test_every_column_of_an_outer_entity_is_checked(self):
+    def test_a_missing_match_is_read_from_its_key(self):
+        """A type may decode NULL to a value, so only the key is trusted to say the
+        row is absent, as in the ORM."""
         _, hydrate = build(sa.select(Author, Book).outerjoin(Book))
-        test = [line for line in hydrate.__source__.splitlines() if " is None and " in line]
-        assert len(test) == 1
-        assert test[0].count(" is None") == 3  # Book has three columns
+        [(_, book)] = hydrate([(4, "dan", True, None, None, "<missing>")])
+        assert book is None
+
+    @pytest.mark.parametrize(
+        "books",
+        [
+            pytest.param(lambda: rf.alias(Book, "b"), id="alias"),
+            pytest.param(lambda: rf.alias(Book, of=sa.select(Book).subquery("s")), id="subquery"),
+        ],
+    )
+    def test_the_key_survives_an_alias(self, books):
+        books = books()
+        statement = sa.select(Author, books).outerjoin(books, books.author_id == Author.id)
+        _, hydrate = build(statement)
+        [(_, book)] = hydrate([(4, "dan", True, None, None, "<missing>")])
+        assert book is None
+
+    def test_a_composite_key_is_absent_only_when_all_of_it_is(self):
+        class Local(rf.Base):
+            metadata = sa.MetaData()
+
+        class Parent(Local):
+            __tablename__ = "parent"
+            id: Mapped[int] = rf.mapped_column(primary_key=True)
+
+        class Edge(Local):
+            __tablename__ = "edge"
+            parent_id: Mapped[int] = rf.mapped_column(sa.ForeignKey("parent.id"), primary_key=True)
+            seq: Mapped[int] = rf.mapped_column(primary_key=True)
+            label: Mapped[str]
+
+        _, hydrate = build(sa.select(Parent, Edge).outerjoin(Edge))
+        [(_, missing), (_, partial)] = hydrate([(1, None, None, "x"), (1, None, 3, None)])
+        assert missing is None
+        assert isinstance(partial, Edge)
+        assert partial.seq == 3
+
+    def test_a_model_with_no_key_is_absent_only_when_every_column_is(self):
+        class Local(rf.Base):
+            metadata = sa.MetaData()
+
+        class Parent(Local):
+            __tablename__ = "parent"
+            id: Mapped[int] = rf.mapped_column(primary_key=True)
+
+        class Note(rf.Base):
+            metadata = Local.metadata
+            __table__ = sa.Table(
+                "notes",
+                Local.metadata,
+                sa.Column("parent_id", sa.ForeignKey("parent.id")),
+                sa.Column("text", sa.String),
+            )
+            parent_id: Mapped[int]
+            text: Mapped[str]
+
+        _, hydrate = build(sa.select(Parent, Note).outerjoin(Note))
+        [(_, missing), (_, unkeyed)] = hydrate([(1, None, None), (1, None, "x")])
+        assert missing is None
+        assert isinstance(unkeyed, Note)
 
 
 class TestGeneratedSource:
