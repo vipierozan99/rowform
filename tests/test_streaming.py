@@ -13,6 +13,9 @@ row for row and type for type, is broken however elegantly it chunks.
 
 from __future__ import annotations
 
+import asyncio
+import gc
+
 import pytest
 import sqlalchemy as sa
 from conftest import Author, Book, Wide, engine_at, pg_url, seed, sqlite_db
@@ -316,6 +319,23 @@ class TestObserver:
         engine.observer = None
         assert len(seen) == 1
         assert len(rows) == read
+
+    async def test_a_yield_per_changed_mid_stream_still_reports_the_whole_stream(self, engine):
+        """A new `yield_per` swaps in a new chunk generator; the one it replaces is
+        finalised while the stream goes on, and must not report it as ended."""
+        seen: list[tuple[str, float, int | None]] = []
+        engine.observer = lambda *call: seen.append(call)
+        async with engine.begin() as conn:
+            result = await conn.stream(sa.select(Author).order_by(Author.id), chunk=1)
+            rows = [await result.fetchone()]
+            result = result.yield_per(2)
+            gc.collect()
+            for _ in range(3):  # asyncio finalises a dropped generator a few turns on
+                await asyncio.sleep(0)
+            rows += [row async for row in result]
+        engine.observer = None
+        assert len(rows) == 4
+        assert [call[2] for call in seen] == [4]
 
     async def test_a_stream_reports_once_with_the_total(self, engine):
         seen: list[tuple[str, float, int | None]] = []

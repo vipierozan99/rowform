@@ -134,6 +134,7 @@ class Connection:
             raise
         total = 0
         reported = False
+        current = 0
 
         def report() -> None:
             nonlocal reported
@@ -146,7 +147,14 @@ class Connection:
             await_only(result.close())
             report()
 
-        async def chunks(size: int | None) -> AsyncIterator[list[Any]]:
+        def chunks(size: int | None) -> AsyncIterator[list[Any]]:
+            # A new `yield_per` replaces the generator mid-stream; only the stream's
+            # latest one may report it as ended when finalised.
+            nonlocal current
+            current += 1
+            return read(size, current)
+
+        async def read(size: int | None, generation: int) -> AsyncIterator[list[Any]]:
             nonlocal total
             # Not `size or chunk`: an explicit 0 must reach the guard.
             wanted = size if size is not None else chunk
@@ -162,7 +170,8 @@ class Connection:
                 await result.close()
                 raise
             finally:
-                report()
+                if generation == current:
+                    report()
 
         # `yield_per` is what Core's stream carries, and what sizes `partitions()`
         # and `fetchmany()` when the caller gives none.
