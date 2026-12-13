@@ -1,8 +1,6 @@
-"""A one-shot SELECT fetched whole runs outside a transaction where the driver
-allows it: on sqlite, which already runs a statement on its own unless `BEGIN` is
-sent, rowform's `BEGIN` listener is told not to send one
-(`sa_engine.execution_options(**driver.autocommit)`, the caller's engine and pool).
-On postgres it runs in Core's transaction, as everything else does everywhere.
+"""A one-shot SELECT runs on an ordinary Core connection of the caller's engine:
+on sqlite pysqlite sends no `BEGIN` before it, and on postgres it runs in Core's
+transaction, as everything else does everywhere.
 """
 
 from __future__ import annotations
@@ -26,44 +24,10 @@ def url(request):
     return pg_url(request.getfixturevalue("pg_dsn"), request.param)
 
 
-def autocommitted(db: rf.Engine) -> list[bool]:
-    """Per statement sent, whether it ran on a connection with the driver's
-    autocommit options."""
-    seen: list[bool] = []
-    wanted = db.driver.autocommit
-
-    def record(conn, *_args) -> None:
-        options = conn.get_execution_options()
-        seen.append(all(options.get(k) == v for k, v in wanted.items()))
-
-    event.listen(db.sa_engine.sync_engine, "before_cursor_execute", record)
-    return seen
-
-
 class TestAOneShotSelect:
-    async def test_runs_without_a_transaction_on_sqlite(self, sqlite_engine):
-        seen = autocommitted(sqlite_engine)
-        assert [r.name for r in await sqlite_engine.fetch_all(BY_NAME)] == NAMES
-        assert (await sqlite_engine.fetch_one(BY_NAME)).name == NAMES[0]
-        prepared = sqlite_engine.prepare(BY_NAME)
-        assert [r.name for r in await sqlite_engine.fetch_all(prepared)] == NAMES
-        assert seen == [True, True, True]
-
-    async def test_everything_else_keeps_its_transaction(self, sqlite_engine):
-        engine = sqlite_engine
-        seen = autocommitted(engine)
-        assert [r.name async for r in engine.fetch_iter(BY_NAME)] == NAMES
-        await engine.fetch_all(
-            sa.insert(Author).values(id=99, name="zed", active=True).returning(Author)
-        )
-        assert (await engine.execute(BY_NAME)).scalars().first().name == NAMES[0]
-        async with engine.begin() as conn:
-            await conn.fetch_all(BY_NAME)
-        assert seen == [False] * 4
-
     async def test_on_sqlite_no_begin_is_sent(self, sqlite_engine, monkeypatch):
         """The wire-level form, in the style of
-        `test_transactions.py::TestSqliteBeginCost`: the hops to aiosqlite's worker
+        `test_transactions.py::TestSqliteTransactionsStayPysqlites`: the hops to aiosqlite's worker
         thread are Core's cursor and statement and the reset on return, no `BEGIN`."""
         import aiosqlite
 

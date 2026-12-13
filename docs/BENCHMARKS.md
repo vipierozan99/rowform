@@ -58,10 +58,10 @@ absolutes do not compare across the two; ratios do.
 | SQLAlchemy Core | 2.478 | 4.098 | 6.672 | 0.383 | | 1.00x | 1.00x | 1.00x | 1.00x |
 | SQLAlchemy ORM | 7.931 | 13.556 | 14.593 | 0.541 | | 3.20x | 3.31x | 2.19x | 1.41x |
 
-On sqlite, rowform's read is in a real transaction and stock Core's is not: pysqlite
-sends no `BEGIN` before a `SELECT`, and rowform applies SQLAlchemy's pysqlite recipe
-so that savepoints work. That round trip is a real difference in what the two provide,
-and it is most of the `@1` gap.
+When this table was recorded, rowform's sqlite read was in a real transaction and
+stock Core's was not: pysqlite sends no `BEGIN` before a `SELECT`, and rowform
+applied SQLAlchemy's pysqlite recipe so that savepoints worked. That round trip was
+most of the `@1` gap. rowform no longer applies it; the recipe is the application's.
 
 Trial-to-trial spread: under 4.2% on every `@1000` cell quoted (4.0% on postgres); the `@1` cell is
 looser (up to 20% on the one-shot row) and its medians reproduced across two runs to
@@ -121,7 +121,7 @@ tree. A run that fails any of them is recorded `quotable=False`.
 
 Not a gate, and the audit to repeat when a floor is added: what each contender *sends*.
 `log_statement=all` on postgres, a hop count on aiosqlite's worker thread
-(`tests/test_transactions.py::TestSqliteBeginCost`, `tests/test_oneshot_checkout.py`).
+(`tests/test_transactions.py::TestSqliteTransactionsStayPysqlites`, `tests/test_oneshot_checkout.py`).
 Byte equality cannot see a missing `BEGIN`.
 
 ## Lessons

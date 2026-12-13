@@ -11,13 +11,13 @@ The rules every cell is built on:
 * **Identical payload work.** Every non-floor contender builds its payload with the
   shared per-shape builder (`_flat_objs`/`_join_objs`/`_wide_objs`); the floors use
   the positional dict builders, which are cheaper — a floor must do strictly less.
-* **Every read is inside `BEGIN`…`COMMIT`**, because that is what the application
-  code being compared against looks like. The one exception is `rowform (one-shot)`,
-  which prices `Engine.fetch_all()` on its own: on sqlite it sends no `BEGIN`.
+* **Every read is inside a transaction block** (`engine.begin()`), because that is
+  what the application code being compared against looks like. The one exception
+  is `rowform (one-shot)`, which prices `Engine.fetch_all()` on its own.
 * **Floors send the transaction the contenders send on that backend.** On postgres
-  that is a real `BEGIN`/`COMMIT` on the driver connection. On sqlite rowform sends a
-  literal `BEGIN` (pysqlite's savepoints are broken without one — `SqliteDriver`),
-  while stock SQLAlchemy sends nothing before a SELECT; the floors match rowform.
+  that is a real `BEGIN`/`COMMIT` on the driver connection. On sqlite pysqlite sends
+  no `BEGIN` before a SELECT, under rowform as under Core, and the floors end with
+  the DBAPI's `commit()` as Core's block does.
 
 `rowform (via Core)` is not shipped: it builds the same dataclasses from Core's rows
 with a plain constructor, so its distance to `rowform` is what rowform's planning and
@@ -262,7 +262,6 @@ async def flat_raw_aiosqlite(init: ContenderInit) -> tuple[Target, Teardown]:
 
     async def target() -> bytes:
         async with pool.acquire() as conn:
-            await conn.execute("BEGIN")
             cur = await conn.execute(sql, params)
             rows = await cur.fetchall()
             await conn.commit()
@@ -312,7 +311,7 @@ async def flat_rowform_idiomatic(init: ContenderInit) -> tuple[Target, Teardown]
     "rowform (one-shot)",
     backend="sqlite",
     shape="flat",
-    description="`Engine.fetch_all()` off the engine: no scope, and on sqlite no BEGIN.",
+    description="`Engine.fetch_all()` off the engine: no scope, ended by the pool.",
 )
 async def flat_rowform_oneshot(init: ContenderInit) -> tuple[Target, Teardown]:
     """The API's single-read form. On sqlite it skips the transaction every other
@@ -381,7 +380,6 @@ async def join_raw_aiosqlite(init: ContenderInit) -> tuple[Target, Teardown]:
 
     async def target() -> bytes:
         async with pool.acquire() as conn:
-            await conn.execute("BEGIN")
             cur = await conn.execute(sql, params)
             rows = await cur.fetchall()
             await conn.commit()
@@ -481,7 +479,6 @@ async def wide_raw_aiosqlite(init: ContenderInit) -> tuple[Target, Teardown]:
 
     async def target() -> bytes:
         async with pool.acquire() as conn:
-            await conn.execute("BEGIN")
             cur = await conn.execute(sql, params)
             rows = await cur.fetchall()
             await conn.commit()

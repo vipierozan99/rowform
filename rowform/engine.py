@@ -66,11 +66,6 @@ class Engine:
         #: The wrapped engine; never opened or disposed here.
         self.sa_engine = engine
         self.driver: Driver = driver_for(engine.dialect)
-        self.driver.configure(engine)
-        # A one-shot SELECT fetched whole is one statement, so where the driver allows
-        # it, it runs with no BEGIN and no ROLLBACK around it.
-        autocommit = self.driver.autocommit
-        self._reads = engine.execution_options(**autocommit) if autocommit else engine
         #: Reassignable at any time; `None` disables it. Exceptions it raises are
         #: not caught — it runs on the caller's path.
         self.observer = observer
@@ -206,7 +201,7 @@ class Engine:
                     yield row
             return
         async with (
-            self._oneshot(statement, stream=True) as own,
+            self._oneshot(statement) as own,
             aclosing(self._stream_rows(own, statement, params, chunk)) as rows,
         ):
             async for row in rows:
@@ -399,20 +394,12 @@ class Engine:
         return wrapped
 
     @asynccontextmanager
-    async def _oneshot(
-        self, statement: Any, *, stream: bool = False
-    ) -> AsyncIterator[AsyncConnection]:
-        """A one-shot's own connection: committed unless the statement is a SELECT. A
-        SELECT fetched whole runs on `_reads`; a stream keeps its transaction, which a
-        server-side cursor needs.
+    async def _oneshot(self, statement: Any) -> AsyncIterator[AsyncConnection]:
+        """A one-shot's own connection: committed unless the statement is a SELECT,
+        which ends in the pool's rollback.
         """
         engine = self.sa_engine
-        if not getattr(statement, "is_select", False):
-            cm = engine.begin()
-        elif stream:
-            cm = engine.connect()
-        else:
-            cm = self._reads.connect()
+        cm = engine.connect() if getattr(statement, "is_select", False) else engine.begin()
         async with cm as sa_conn:
             yield sa_conn
 
@@ -493,7 +480,9 @@ def _hook(sync: Any) -> Any:
     @event.listens_for(root, "before_cursor_execute")
     def _before(conn, cursor, statement, parameters, context, executemany) -> None:
         if (run := mine()) is not None:
-            if run.caller is not None and context.cache_hit is CacheStats.NO_CACHE_KEY:
+            # Driver SQL, such as a `begin` listener's `BEGIN`, has no cache key to lack.
+            compiled = context.compiled is not None
+            if compiled and run.caller is not None and context.cache_hit is CacheStats.NO_CACHE_KEY:
                 # Before the cursor runs it, so a warning made an error stops a write.
                 _warn_uncacheable(run.caller, statement)
                 run.caller = None

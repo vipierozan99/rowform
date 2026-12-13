@@ -40,7 +40,7 @@ serializes about 2x slower — leave `slots` off for JSON endpoints.
 ## One-shot or transaction
 
 A one-shot runs one statement on a pooled connection, in a transaction of its own
-as Core runs one (on sqlite with no `BEGIN` at all). When two statements must
+as Core runs one. When two statements must
 agree, `db.begin()` holds one connection in one transaction: it is
 `AsyncEngine.begin()`, yielding an `rf.Connection`.
 
@@ -243,6 +243,10 @@ async with db.begin() as conn:
     async with conn.begin_nested():                 # a savepoint
         await conn.execute(...)
 ```
+
+On sqlite, savepoints need SQLAlchemy's non-legacy transaction mode, which rowform
+leaves to you: `create_async_engine(url, connect_args={"autocommit": False})` on
+Python 3.12+ (README, "Transactions").
 
 A unique violation raises `sa.exc.IntegrityError`, as it does through SQLAlchemy;
 the driver's own exception is `.orig` (asyncpg's, one `__cause__` below).

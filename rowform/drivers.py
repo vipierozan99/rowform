@@ -1,6 +1,5 @@
 """What differs between drivers once SQLAlchemy owns the pool, the transaction and
-every statement: the sqlite setup SQLAlchemy documents, interrupting a cancelled
-sqlite statement, and COPY.
+every statement: interrupting a cancelled sqlite statement, and COPY.
 
 Nothing here opens a connection; each method takes `native()` of the connection
 SQLAlchemy checked out, and the dialect is the wrapping engine's own.
@@ -14,7 +13,6 @@ from functools import cached_property
 from typing import Any
 
 import sqlalchemy as sa
-from sqlalchemy import event
 from sqlalchemy.util import await_only
 
 from .errors import ConfigurationError, UnsupportedError
@@ -22,14 +20,6 @@ from .errors import ConfigurationError, UnsupportedError
 
 class Driver(ABC):
     """One driver's primitives; `driver_for()` picks one from the dialect."""
-
-    #: The execution options that run a one-shot SELECT outside a transaction; none
-    #: on postgres, where Core's transaction stays. SQLAlchemy's asyncpg adapter
-    #: prepares and executes in two round trips, which a transaction pooler can send
-    #: to different servers, and psycopg drops its prepared statements only on a
-    #: ROLLBACK, so in autocommit one whose result type a migration changed fails on
-    #: every call until the connection is replaced.
-    autocommit: dict[str, Any] = {}  # noqa: RUF012
 
     #: True when the driver connection is still outside a transaction SQLAlchemy has
     #: opened, and needs `enter_transaction()` before COPY (asyncpg only).
@@ -48,9 +38,6 @@ class Driver(ABC):
         """Put the driver connection inside the transaction SQLAlchemy opened on
         `sa_conn`. Default: nothing — it already is, except on asyncpg.
         """
-
-    def configure(self, engine: Any) -> None:
-        """Per-driver setup on the `AsyncEngine` being wrapped. Default: none."""
 
     def on_cancelled(self, dbapi_connection: Any, cursor: Any) -> None:
         """Called in Core's greenlet, from its error hook, when a rowform statement is
@@ -88,40 +75,8 @@ class Driver(ABC):
         )
 
 class SqliteDriver(Driver):
-    """aiosqlite."""
-
-    # Not SQLAlchemy's AUTOCOMMIT: resetting it on checkin costs a PRAGMA and undoes
-    # `configure()`'s `isolation_level = None`, under which sqlite already runs a
-    # statement outside a transaction unless `BEGIN` is sent.
-    autocommit = {"rowform_no_begin": True}  # noqa: RUF012
-
-    def configure(self, engine: Any) -> None:
-        """SQLAlchemy's documented pysqlite recipe: `isolation_level=None` and an explicit
-        `BEGIN` on the `begin` event. Without it `begin_nested()`'s savepoint lands
-        outside the transaction (pysqlite begins before DML, not before SAVEPOINT) and
-        silently survives the outer rollback.
-        """
-        sync = engine.sync_engine
-        # An `execution_options()` clone shares its parent's pool and fires its
-        # parent's listeners with its own, so the listeners go on the root
-        # (`_proxied`, SQLAlchemy-private): on both, `BEGIN` would be sent twice.
-        while (parent := getattr(sync, "_proxied", None)) is not None:
-            sync = parent
-        if getattr(sync, "_rowform_sqlite_configured", False):
-            return
-        sync._rowform_sqlite_configured = True
-
-        @event.listens_for(sync, "connect")
-        def _no_implicit_begin(dbapi_connection: Any, _record: Any) -> None:
-            dbapi_connection.isolation_level = None
-
-        @event.listens_for(sync, "begin")
-        def _explicit_begin(conn: Any) -> None:
-            if conn.get_execution_options().get("rowform_no_begin"):
-                return
-            # Driver connection: one worker-thread hop, not the cursor adapter's three.
-            # `await_only` is safe: rowform is async-only, so this runs in a greenlet.
-            await_only(conn.connection.driver_connection.execute("BEGIN"))
+    """aiosqlite. The engine's transactions stay pysqlite's: SQLAlchemy's savepoint
+    recipe is the application's to apply, since it changes every connection of it."""
 
     def on_cancelled(self, dbapi_connection: Any, cursor: Any) -> None:
         """`interrupt()` the statement still running in aiosqlite's worker thread:

@@ -43,7 +43,7 @@ async def pair(request, tmp_path):
 
     All three drivers, because "the same transaction" is three different
     mechanisms underneath: psycopg's connection is transactional in its own
-    right, sqlite gets an explicit BEGIN from `SqliteDriver.configure`, and
+    right, pysqlite begins before the first write, and
     asyncpg has none until `AsyncpgDriver.enter_transaction` puts it in one.
     Asserting the goal on sqlite alone is how the asyncpg case came to be written
     and stay broken — so naming psycopg here and then not running it was the same

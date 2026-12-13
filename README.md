@@ -112,15 +112,22 @@ async with db.connect() as conn:          # commit-as-you-go, like AsyncConnecti
 On a connection you opened yourself, `rf.Connection(db, sa_conn)` does the same; it
 takes one from the engine `db` wraps, or from an `execution_options()` copy of it,
 and refuses any other. A one-shot
-`fetch_all`/`fetch_one` on a `SELECT` runs in a transaction as Core runs one,
-except on sqlite, where rowform sends no `BEGIN` before it: one statement, one
-snapshot. A read that needs a transaction or an isolation level goes through a
+`fetch_all`/`fetch_one` on a `SELECT` runs in a transaction as Core runs one. A read that needs a transaction or an isolation level goes through a
 connection: `db.begin(isolation_level="REPEATABLE READ")`. Inside one, `db.fetch_*`
 runs on another pooled connection, outside its transaction.
 
-On aiosqlite, wrapping an engine registers SQLAlchemy's documented pysqlite recipe
-on it (`isolation_level=None` plus an explicit `BEGIN`), without which savepoints
-land outside their transaction; this applies to every user of that engine.
+Wrapping an engine changes none of its transactions. On aiosqlite that means
+pysqlite's: no `BEGIN` before a `SELECT`, and a savepoint opened before the
+first write lands outside its transaction and survives the outer rollback. If
+you use savepoints on sqlite, turn on real transactions as SQLAlchemy documents
+([Enabling Non-Legacy SQLite Transactional Modes](https://docs.sqlalchemy.org/en/21/dialects/sqlite.html#sqlite-enabling-transactions)):
+
+```python
+engine = create_async_engine(url, connect_args={"autocommit": False})  # Python 3.12+
+```
+
+or, on any Python, its `connect`/`begin` event recipe on `engine.sync_engine`.
+rowform reads correctly under either.
 
 ## Writing and schema
 

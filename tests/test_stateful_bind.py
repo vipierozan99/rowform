@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from conftest import bound, examples, pg_url, sqlite_url
+from conftest import bound, examples, pg_url, sqlite_savepoint_recipe, sqlite_url
 from hypothesis import HealthCheck, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
@@ -52,6 +52,9 @@ class SharedTransaction(RuleBasedStateMachine):
         super().__init__()
         self.loop = asyncio.new_event_loop()
         self.sa_engine = create_async_engine(self.url)
+        if self.sa_engine.dialect.name == "sqlite":
+            # The model's savepoints are transactional ones, which pysqlite's are not.
+            sqlite_savepoint_recipe(self.sa_engine)
         self.db = rf.Engine(self.sa_engine)
         self.committed: dict[int, int] = {}
         self.pending: dict[int, int] = {}
