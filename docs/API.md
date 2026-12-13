@@ -124,16 +124,20 @@ caches, decodes and handles disconnects; rowform plans what the rows mean and
 hydrates them. The driver comes from the URL: `aiosqlite`, `asyncpg`, `psycopg`;
 anything else, or a sync `Engine`, is a `ConfigurationError`.
 
-On an aiosqlite engine, wrapping registers two listeners **on the engine you
-passed**: pool `connect` sets `isolation_level=None`, and engine `begin` sends a
-literal `BEGIN`. This is SQLAlchemy's documented pysqlite recipe (without it
-`begin_nested()` savepoints silently land outside their transaction), and it
-changes transaction behaviour for every user of that `AsyncEngine`, not only
-rowform. Given an `engine.execution_options(...)` clone, the listeners go on
-the engine it was cloned from, which shares its pool. On every engine, wrapping
-also listens to Core's `before_cursor_execute`, `after_cursor_execute` and
-`handle_error`, for the observer and cancellation; they act only on rowform's own
-statements.
+Wrapping changes none of the engine's transactions. On aiosqlite they stay
+pysqlite's: no `BEGIN` before a `SELECT`, and a `begin_nested()` savepoint opened
+before the first write lands outside its transaction and survives the outer
+rollback, exactly as in plain Core. For savepoints, apply SQLAlchemy's
+[non-legacy transaction mode](https://docs.sqlalchemy.org/en/21/dialects/sqlite.html#sqlite-enabling-transactions):
+`connect_args={"autocommit": False}` on Python 3.12+, or its `connect`/`begin`
+event recipe on `engine.sync_engine` on any Python. rowform reads correctly under
+both; under the recipe, the observer reports its `BEGIN` as a statement of the
+call that opened the transaction.
+
+Wrapping listens to Core's `before_cursor_execute`, `after_cursor_execute` and
+`handle_error`, for the observer and cancellation; given an
+`engine.execution_options(...)` clone, the listeners go on the engine it was
+cloned from, which shares its pool. They act only on rowform's own statements.
 
 Attributes: `sa_engine`, `dialect` (the engine's own, `initialize()`d), `driver`,
 `observer` (reassignable), `cached_statements` (the statement shapes planned: one
@@ -155,12 +159,10 @@ Statements compile as Core compiles them, with the engine's `enable_from_linting
 so a SELECT with a cartesian product warns as it would through Core.
 
 A one-shot `SELECT` runs on its own pooled connection in a transaction, as Core
-runs one, ended by the pool's rollback on return. On sqlite it **runs outside a
-transaction**: it checks out from `sa_engine.execution_options(**driver.autocommit)`,
-the same engine and pool, where rowform's `BEGIN` listener sends no `BEGIN` (not
-SQLAlchemy's `AUTOCOMMIT`, which resets with a `PRAGMA` on checkin). A lone
-statement is one snapshot either way; a read that needs a transaction goes through
-[`begin()`](#connections). Postgres keeps Core's transaction: SQLAlchemy's asyncpg adapter
+runs one, ended by the pool's rollback on return (on sqlite, pysqlite's: no
+`BEGIN` unless the engine asks for one). A lone statement is one snapshot either
+way; a read that needs a transaction goes through [`begin()`](#connections).
+Postgres keeps Core's transaction rather than autocommit: SQLAlchemy's asyncpg adapter
 prepares and executes in two round trips, which a transaction pooler could send to
 different servers ([pgbouncer](GUIDE.md#behind-pgbouncer)), and psycopg discards its
 prepared statements on a `ROLLBACK`, so in autocommit one a migration made stale

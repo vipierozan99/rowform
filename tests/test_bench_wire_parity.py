@@ -7,9 +7,8 @@ pins transaction parity instead. Counting happens at the driver — asyncpg's
 `Transaction` and SQLAlchemy's asyncpg adapter both issue `BEGIN`/`COMMIT`
 through `Connection.execute` — so one spy sees every path without server logs.
 
-postgres only: on sqlite the floors spell the same literal `BEGIN` rowform sends,
-and stock SQLAlchemy sends none before a SELECT, so there is no single parity to
-pin there.
+postgres only: on sqlite nothing sends a `BEGIN` before a SELECT, so there is no
+transaction to count.
 """
 
 from __future__ import annotations

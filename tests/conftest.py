@@ -37,6 +37,7 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.orm import Mapped
 from sqlalchemy.pool import NullPool
@@ -283,6 +284,20 @@ def sqlite_db(path: str, **kwargs):
     return engine_at(sqlite_url(path), **kwargs)
 
 
+def sqlite_savepoint_recipe(sa_engine) -> None:
+    """SQLAlchemy's documented aiosqlite recipe, verbatim: the setup docs/API.md
+    tells an application to apply for savepoints, since rowform leaves pysqlite's
+    transactions alone. It affects connections opened after it."""
+
+    @event.listens_for(sa_engine.sync_engine, "connect")
+    def do_connect(dbapi_connection, connection_record):
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(sa_engine.sync_engine, "begin")
+    def do_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
+
 @asynccontextmanager
 async def seeded(url: str):
     async with engine_at(url) as db:
@@ -299,7 +314,7 @@ async def engine(request):
 
     **All three drivers, not two.** The three disagree about what happens to a
     statement run on the driver connection outside a transaction SQLAlchemy
-    opened: sqlite is put in autocommit by `SqliteDriver.configure`, asyncpg has
+    opened: pysqlite begins only before DML, asyncpg has
     no implicit transaction, and psycopg's connection is transactional in its own
     right — so psycopg is the only one where such a write is rolled back on
     release. Running the matrix on the first two alone is how a discarded

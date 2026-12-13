@@ -9,9 +9,21 @@ back discards them.
 
 from __future__ import annotations
 
+import sys
+import warnings
+
 import pytest
 import sqlalchemy as sa
-from conftest import Author, Book, Tag, seed, sqlite_db
+from conftest import (
+    Author,
+    Book,
+    Tag,
+    engine_at,
+    seed,
+    sqlite_db,
+    sqlite_savepoint_recipe,
+    sqlite_url,
+)
 
 import rowform as rf
 
@@ -137,6 +149,15 @@ class TestReadsInsideScopes:
 
 
 class TestSavepoints:
+    @pytest.fixture
+    async def engine(self, engine):
+        """On sqlite, under SQLAlchemy's recipe: without it pysqlite's savepoint
+        lands outside the transaction, in plain Core as through rowform."""
+        if engine.dialect.name == "sqlite":
+            sqlite_savepoint_recipe(engine.sa_engine)
+            await engine.sa_engine.dispose()
+        return engine
+
     async def test_a_nested_block_reports_itself(self, engine):
         async with engine.begin() as conn:
             assert conn.sa_connection.in_nested_transaction() is False
@@ -199,20 +220,15 @@ class TestScopeOptions:
             assert conn.sa_connection.in_nested_transaction() is False
 
 
-class TestSqliteBeginCost:
-    """pysqlite needs a literal `BEGIN` for savepoints to work at all
-    (`SqliteDriver.configure`), and *how* it is sent is a measured cost rather
-    than a detail: through SQLAlchemy's cursor adapter it is three round trips to
-    aiosqlite's worker thread — `cursor()`, `execute()`, `close()` — and on the
-    driver connection it is one. Worth 0.10 ms per scope, per request rather than
-    per row, which is most of a small read (docs/BENCHMARKS.md).
+class TestSqliteTransactionsStayPysqlites:
+    """Wrapping an engine registers nothing that changes its transactions: pysqlite
+    sends no `BEGIN` before a `SELECT`, as under plain Core. SQLAlchemy's savepoint
+    recipe is the application's (`sqlite_savepoint_recipe`), and rowform has to
+    read correctly under it."""
 
-    Asserted here because nothing else would notice it coming back: the cheaper
-    spelling and the expensive one are behaviourally identical, and every test
-    above this one passes either way.
-    """
-
-    async def test_begin_costs_one_driver_round_trip(self, sqlite_engine, monkeypatch):
+    @staticmethod
+    def record_hops(monkeypatch) -> list[str]:
+        """Each statement sent to aiosqlite's worker thread."""
         import aiosqlite
 
         hops: list[str] = []
@@ -224,63 +240,46 @@ class TestSqliteBeginCost:
             return await original(self, fn, *args, **kwargs)
 
         monkeypatch.setattr(aiosqlite.Connection, "_execute", record)
+        return hops
+
+    async def test_wrapping_sends_no_begin(self, sqlite_engine, monkeypatch):
+        hops = self.record_hops(monkeypatch)
         async with sqlite_engine.begin() as conn:
             await conn.fetch_all(sa.select(Author))
+            raw = await conn.sa_connection.get_raw_connection()
+            assert raw.driver_connection._connection.isolation_level == ""
+        assert any("SELECT" in hop for hop in hops), hops
+        assert not any("BEGIN" in hop for hop in hops), hops
 
-        select = next(i for i, hop in enumerate(hops) if "SELECT" in hop)
-        # `cursor` is the SELECT's own, through Core's adapter.
-        assert hops[:select] == ["execute BEGIN", "cursor"], hops
-
-    async def test_wrapping_one_engine_twice_still_sends_one_begin(self, sqlite_engine, monkeypatch):
-        """A second registration would send `BEGIN` twice, which pysqlite rejects."""
-        import aiosqlite
-
-        second = rf.Engine(sqlite_engine.sa_engine)
-        hops: list[str] = []
-        original = aiosqlite.Connection._execute
-
-        async def record(self, fn, *args, **kwargs):
-            sql = next((a for a in args if isinstance(a, str)), "")
-            hops.append(f"{getattr(fn, '__name__', '?')} {sql}".strip())
-            return await original(self, fn, *args, **kwargs)
-
-        monkeypatch.setattr(aiosqlite.Connection, "_execute", record)
-        async with second.begin() as conn:
-            await conn.fetch_all(sa.select(Author))
-
-        assert [hop for hop in hops if "BEGIN" in hop] == ["execute BEGIN"], hops
-
-
-class TestSqliteEnginesThatShareAPool:
-    """`engine.execution_options(...)` returns a second engine over the same pool,
-    whose events include the first's. The explicit `BEGIN` (`SqliteDriver.configure`)
-    registered on both was sent twice, and sqlite refused the second — for Core's
-    own statements on that engine too, not only rowform's.
-    """
-
-    @pytest.mark.parametrize("order", ["parent first", "clone first", "clone only"])
-    async def test_each_transaction_begins_once(self, sqlite_path, order):
-        async with sqlite_db(sqlite_path) as db:
+    async def test_the_recipes_begin_is_not_the_callers_statement(self, sqlite_path):
+        """The recipe's `BEGIN` runs inside a one-shot's autobegin. It is a round
+        trip, so the observer reports it, but it is driver SQL, not an uncacheable
+        statement of the caller's."""
+        seen: list[str] = []
+        async with sqlite_db(sqlite_path, observer=lambda sql, *_: seen.append(sql)) as db:
+            sqlite_savepoint_recipe(db.sa_engine)
             await seed(db)
-        from sqlalchemy.ext.asyncio import create_async_engine
+            seen.clear()
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", rf.UncacheableStatementWarning)
+                assert len(await db.fetch_all(sa.select(Author))) == 4
+        assert seen[0] == "BEGIN"
+        assert seen[1].startswith("SELECT")
 
-        parent = create_async_engine(f"sqlite+aiosqlite:///{sqlite_path}")
-        clone = parent.execution_options(stream_results=False)
-        wrap = {"parent first": [parent, clone], "clone first": [clone, parent], "clone only": [clone]}
-        engines = [rf.Engine(engine) for engine in wrap[order]]
-        try:
-            for db in engines:
+    @pytest.mark.skipif(sys.version_info < (3, 12), reason="sqlite3's autocommit is 3.12+")
+    async def test_under_autocommit_false_a_savepoint_goes_with_its_transaction(self, sqlite_path):
+        """SQLAlchemy's other spelling, on Python 3.12+: sqlite3's own PEP 249 mode."""
+        url = sqlite_url(sqlite_path)
+        async with engine_at(url, connect_args={"autocommit": False}) as db:
+            await seed(db)
+            with pytest.raises(Boom):
                 async with db.begin() as conn:
-                    assert len(await conn.fetch_all(sa.select(Author))) == 4
-                    async with conn.begin_nested() as savepoint:
-                        await conn.execute(sa.delete(Author.__table__))
-                        await savepoint.rollback()
-                    assert len(await conn.fetch_all(sa.select(Author))) == 4
-            for engine in (parent, clone):
-                async with engine.begin() as conn:
-                    assert len((await conn.execute(sa.select(Author))).all()) == 4
-        finally:
-            await parent.dispose()
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            sa.insert(Author.__table__).values(id=50, name="x", active=True)
+                        )
+                    raise Boom
+            assert len(await db.fetch_all(sa.select(Author))) == 4
 
 
 class TestTheConnectionSurface:
