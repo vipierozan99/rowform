@@ -21,10 +21,6 @@ from .errors import ConfigurationError, UnsupportedError
 class Driver(ABC):
     """One driver's primitives; `driver_for()` picks one from the dialect."""
 
-    #: True when the driver connection is still outside a transaction SQLAlchemy has
-    #: opened, and needs `enter_transaction()` before COPY (asyncpg only).
-    defers_transaction = False
-
     def __init__(self, dialect: Any):
         self.dialect = dialect
 
@@ -91,8 +87,6 @@ class SqliteDriver(Driver):
 
 class AsyncpgDriver(Driver):
     """asyncpg. JSON codecs are registered by SQLAlchemy's dialect `on_connect`."""
-
-    defers_transaction = True
 
     def native(self, dbapi_connection):
         return dbapi_connection
