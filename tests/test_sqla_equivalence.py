@@ -26,6 +26,7 @@ import pytest
 import sqlalchemy as sa
 from conftest import create_all, drop_all, engine_at, pg_url, sqlite_url
 from sqlalchemy import orm
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped
 
 import rowform as rf
@@ -250,3 +251,85 @@ async def test_a_join_matches_the_orm_field_by_field(backend):
     for (rf_maker, rf_widget), (sa_maker, sa_widget) in zip(rf_rows, sa_rows, strict=True):
         _assert_same(rf_maker, sa_maker, RfMaker.__columns__)
         _assert_same(rf_widget, sa_widget, RfWidget.__columns__)
+
+
+# --------------------------------------------------------------------------
+# Tables the ORM declares, as an application adopting rowform already has them.
+# --------------------------------------------------------------------------
+
+
+class SaUser(SaBase):
+    __tablename__ = "eq_user"
+
+    id: orm.Mapped[int] = orm.mapped_column(primary_key=True)
+    name: orm.Mapped[str]
+    joined: orm.Mapped[dt.date]
+
+
+class RfUser(RfBase):
+    __table__ = SaUser.__table__
+
+    id: Mapped[int]
+    name: Mapped[str]
+    joined: Mapped[dt.date]
+
+
+USERS = [
+    {"id": 1, "name": "ada", "joined": dt.date(2020, 1, 2)},
+    {"id": 2, "name": "brian", "joined": dt.date(2021, 3, 4)},
+]
+
+
+@pytest.fixture
+async def orm_engine(engine):
+    """`engine`, with the ORM's own tables created and seeded."""
+    try:
+        await drop_all(engine, SaBase.metadata)
+        await create_all(engine, SaBase.metadata)
+        await engine.execute(sa.insert(SaMaker.__table__), MAKERS)
+        await engine.execute(sa.insert(SaUser.__table__), USERS)
+        yield engine
+    finally:
+        await drop_all(engine, SaBase.metadata)
+
+
+async def test_selecting_an_orm_model_yields_cores_column_tuples(orm_engine):
+    """Core has no mapper to build a `SaMaker` with, so neither does rowform. No
+    rowform model is declared over this table: one would claim the statement."""
+    stmt = sa.select(SaMaker).order_by(SaMaker.id)
+
+    rows = await orm_engine.fetch_all(stmt)
+    async with orm_engine.sa_engine.connect() as conn:
+        core_rows = (await conn.execute(stmt)).all()
+
+    assert len(rows) == len(MAKERS)
+    assert rows == [tuple(row) for row in core_rows]
+    assert {type(row) for row in rows} == {tuple}
+
+
+async def test_a_model_over_an_orm_models_table_hydrates(orm_engine):
+    rows = await orm_engine.fetch_all(sa.select(RfUser).order_by(RfUser.id))
+    assert rows == [RfUser(**user) for user in USERS]
+
+
+@pytest.mark.parametrize("rowform_first", [True, False])
+async def test_the_orm_and_rowform_read_one_table_in_one_session(orm_engine, rowform_first):
+    async with AsyncSession(orm_engine.sa_engine) as session:
+
+        async def read_rowform():
+            conn = rf.Connection(orm_engine, await session.connection())
+            return await conn.fetch_all(sa.select(RfUser).order_by(RfUser.id))
+
+        async def read_orm():
+            return (await session.scalars(sa.select(SaUser).order_by(SaUser.id))).all()
+
+        if rowform_first:
+            rf_rows, sa_rows = await read_rowform(), await read_orm()
+        else:
+            sa_rows, rf_rows = await read_orm(), await read_rowform()
+
+        assert {type(row) for row in rf_rows} == {RfUser}
+        assert {type(row) for row in sa_rows} == {SaUser}
+        assert len(rf_rows) == len(sa_rows) == len(USERS)
+        for rf_row, sa_row in zip(rf_rows, sa_rows, strict=True):
+            _assert_same(rf_row, sa_row, RfUser.__columns__)
