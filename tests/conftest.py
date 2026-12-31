@@ -225,8 +225,9 @@ def sqlite_path(tmp_path_factory):
 
 
 def _pg_reachable():
+    url = sa.make_url(PG_DSN)
     try:
-        with socket.create_connection(("127.0.0.1", 5432), timeout=1):
+        with socket.create_connection((url.host or "127.0.0.1", url.port or 5432), timeout=1):
             return True
     except OSError:
         return False
