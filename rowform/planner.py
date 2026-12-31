@@ -143,7 +143,18 @@ def models_selected(stmt: Any) -> tuple[Any, ...]:
     it beside the subquery, where SQLAlchemy's cache key does not see it, so two
     statements with one key can still differ in this.
     """
-    return tuple(model_for(element) for element in _raw(stmt) if isinstance(element, FromClause))
+    return tuple(
+        None if _is_orm(element) else model_for(element)
+        for element in _raw(stmt)
+        if isinstance(element, FromClause)
+    )
+
+
+def _is_orm(element: Any) -> bool:
+    """An ORM class in the select list: its table, annotated. It yields columns, as in
+    Core, even where a rowform model is declared over the same table.
+    """
+    return "parententity" in element._annotations
 
 
 def _entity_starts(stmt: Any) -> set[int]:
@@ -159,7 +170,8 @@ def _entity_starts(stmt: Any) -> set[int]:
     index = 0
     for element in raw:
         if isinstance(element, FromClause):
-            starts.add(index)
+            if not _is_orm(element):
+                starts.add(index)
             index += len(list(element.exported_columns))
         else:
             index += 1

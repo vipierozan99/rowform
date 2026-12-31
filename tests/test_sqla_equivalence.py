@@ -294,8 +294,7 @@ async def orm_engine(engine):
 
 
 async def test_selecting_an_orm_model_yields_cores_column_tuples(orm_engine):
-    """Core has no mapper to build a `SaMaker` with, so neither does rowform. No
-    rowform model is declared over this table: one would claim the statement."""
+    """Core has no mapper to build a `SaMaker` with, so neither does rowform."""
     stmt = sa.select(SaMaker).order_by(SaMaker.id)
 
     rows = await orm_engine.fetch_all(stmt)
@@ -310,6 +309,22 @@ async def test_selecting_an_orm_model_yields_cores_column_tuples(orm_engine):
 async def test_a_model_over_an_orm_models_table_hydrates(orm_engine):
     rows = await orm_engine.fetch_all(sa.select(RfUser).order_by(RfUser.id))
     assert rows == [RfUser(**user) for user in USERS]
+
+
+async def test_a_rowform_model_does_not_claim_the_orm_models_select(orm_engine):
+    """`RfUser` marks the table `SaUser` selects too; which class was selected decides,
+    whichever ran first. Pins the private `parententity` annotation the planner reads."""
+    for _ in range(2):
+        orm_rows = await orm_engine.fetch_all(sa.select(SaUser).order_by(SaUser.id))
+        rf_rows = await orm_engine.fetch_all(sa.select(RfUser).order_by(RfUser.id))
+        assert orm_rows == [tuple(user.values()) for user in USERS]
+        assert rf_rows == [RfUser(**user) for user in USERS]
+
+    other = rf.alias(RfUser, "other")
+    (both,) = await orm_engine.fetch_all(
+        sa.select(other, SaUser).join(SaUser, SaUser.id == other.id).where(other.id == 1)
+    )
+    assert both == (RfUser(**USERS[0]), *USERS[0].values())
 
 
 @pytest.mark.parametrize("rowform_first", [True, False])
