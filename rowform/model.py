@@ -16,6 +16,7 @@ import datetime
 import decimal
 import enum
 import functools
+import inspect
 import operator
 import types
 import typing
@@ -212,10 +213,12 @@ class ModelMeta(type):
             slotted.setdefault("__slots__", ())
             return super().__new__(mcls, name, bases, slotted)
 
+        # `__annotate_func__` (3.14) is the class body's `Mapped[]` annotations, which
+        # `__annotations__` below replaces.
         namespace: dict[str, Any] = {
             key: value
             for key, value in ns.items()
-            if key not in fields and key not in ("__dict__", "__weakref__")
+            if key not in fields and key not in ("__dict__", "__weakref__", "__annotate_func__")
         }
         namespace["__annotations__"] = {n: f.py_type for n, f in fields.items()}
         for field_name, field in fields.items():
@@ -341,7 +344,8 @@ def _collect_specs(cls: type, bases: tuple[type, ...], ns: dict[str, Any]) -> di
     for base in reversed(cls.__mro__[1:]):
         specs.update(getattr(base, "__rowform_specs__", None) or {})
 
-    own_names = ns.get("__annotations__", {})
+    # Not `ns`: on 3.14 a class body has no `__annotations__` until they are asked for.
+    own_names = inspect.get_annotations(cls)
     hints = get_type_hints(cls, include_extras=True)
     for field_name in own_names:
         hint = hints.get(field_name)
