@@ -51,18 +51,18 @@ def view(name: str, metadata: sa.MetaData, select: Any, *, schema: str | None = 
     it after the tables, `drop_all(metadata)` drops it before them.
     """
     declared_views = views(metadata)
-    if name in declared_views:
-        raise DeclarationError(f"view {name!r} is already declared on this MetaData")
     columns = [
         sa.Column(column.name, _own_type(column.type), key=column.key)
         for column in select.selected_columns
     ]
     declared = View(name, sa.MetaData(), *columns, schema=schema)
+    if declared.key in declared_views:
+        raise DeclarationError(f"view {declared.key!r} is already declared on this MetaData")
     declared.definition = select
     if not declared_views:
         event.listen(metadata, "after_create", _create_all)
         event.listen(metadata, "before_drop", _drop_all)
-    declared_views[name] = declared
+    declared_views[declared.key] = declared
     return declared
 
 
@@ -74,7 +74,9 @@ def _own_type(type_: sa.types.TypeEngine[Any]) -> sa.types.TypeEngine[Any]:
 
 
 def views(metadata: sa.MetaData) -> dict[str, View]:
-    """The views declared on `metadata`, by name, in declaration order."""
+    """The views declared on `metadata`, in declaration order, keyed as
+    `metadata.tables` is: `schema.name`, or `name` without a schema.
+    """
     return metadata.info.setdefault(VIEWS_KEY, {})
 
 

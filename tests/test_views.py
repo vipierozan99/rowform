@@ -56,6 +56,17 @@ class TestDeclaration:
         with pytest.raises(rf.DeclarationError, match="v_ada_books"):
             ada_books(metadata)
 
+    def test_a_name_is_declared_once_per_schema(self):
+        """Keyed as `MetaData.tables` is: `schema.name`, or `name` without a schema."""
+        metadata = sa.MetaData()
+        select = sa.select(Book.id)
+        bare = rf.view("v", metadata, select)
+        a = rf.view("v", metadata, select, schema="a")
+        b = rf.view("v", metadata, select, schema="b")
+        assert rf.views(metadata) == {"v": bare, "a.v": a, "b.v": b}
+        with pytest.raises(rf.DeclarationError, match=r"'a\.v'"):
+            rf.view("v", metadata, select, schema="a")
+
     def test_the_ddl_renders_its_select_with_literals(self):
         view = ada_books(sa.MetaData())
         create = str(rf.CreateView(view).compile(dialect=postgresql.dialect()))
@@ -121,6 +132,37 @@ class TestOnTheDatabase:
         await drop_all(engine, metadata)
         await create_all(engine, metadata)
         assert rf.views(metadata)["v_ada_first"] is top
+
+    async def test_one_name_in_two_schemas(self, pg_engine):
+        """Each schema gets its own view, and a `drop_all` drops both."""
+        metadata = sa.MetaData()
+        schemas = ("rf_views_a", "rf_views_b")
+        first, second = (
+            rf.view("v_book", metadata, sa.select(Book.id).where(Book.id == id_), schema=schema)
+            for schema, id_ in zip(schemas, (10, 11), strict=True)
+        )
+
+        async def view_names():
+            async with pg_engine.sa_engine.connect() as conn:
+                return await conn.run_sync(
+                    lambda sync: [sa.inspect(sync).get_view_names(schema=s) for s in schemas]
+                )
+
+        async def each_schema(ddl, **options):
+            async with pg_engine.sa_engine.begin() as conn:
+                for schema in schemas:
+                    await conn.execute(ddl(schema, **options))
+
+        await each_schema(sa.schema.DropSchema, cascade=True, if_exists=True)
+        await each_schema(sa.schema.CreateSchema)
+        try:
+            await create_all(pg_engine, metadata)
+            assert await pg_engine.fetch_all(sa.select(first.c.id)) == [10]
+            assert await pg_engine.fetch_all(sa.select(second.c.id)) == [11]
+            await drop_all(pg_engine, metadata)
+            assert await view_names() == [[], []]
+        finally:
+            await each_schema(sa.schema.DropSchema, cascade=True, if_exists=True)
 
 
 def test_author_is_untouched_by_a_view_over_it():
