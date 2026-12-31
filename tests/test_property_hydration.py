@@ -138,8 +138,7 @@ VALUES |= {
 COLUMN_NAMES = sorted(VALUES)
 rows = st.fixed_dictionaries(VALUES)
 
-# Up to six selected columns: past four the static types degrade to `Any`
-# by design, but the runtime behaviour must not.
+# Up to six selected columns: the runtime must hold at any arity, as the types do.
 projections = st.lists(st.sampled_from(COLUMN_NAMES), min_size=1, max_size=6, unique=True)
 
 
