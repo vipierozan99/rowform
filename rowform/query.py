@@ -25,7 +25,7 @@ class CoreQuery(Generic[R]):
         compiled = self._compiled = statement.compile(dialect=dialect)
         self.sql: str = compiled.string
         self._plan: Plan | None = plan(statement, compiled) if _returns_rows(statement) else None
-        #: A SELECT, as opposed to a write with RETURNING; decides commit.
+        #: A SELECT, as opposed to a write with RETURNING.
         self.is_select: bool = bool(getattr(statement, "is_select", False))
 
     @property

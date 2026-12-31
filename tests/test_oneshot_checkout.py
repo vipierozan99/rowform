@@ -1,6 +1,7 @@
 """A one-shot SELECT runs on an ordinary Core connection of the caller's engine:
 on sqlite pysqlite sends no `BEGIN` before it, and on postgres it runs in Core's
-transaction, as everything else does everywhere.
+transaction, as everything else does everywhere. One that writes through a CTE is
+committed.
 """
 
 from __future__ import annotations
@@ -104,3 +105,68 @@ class TestADeadConnectionIsRetired:
                 await _read(db, path)
             assert invalidated, "the dead connection went back into the pool"
             assert await _read(db, path) == NAMES
+
+
+READS = ["fetch_all", "fetch_one", "fetch_iter", "execute"]
+
+
+class TestAOneShotSelectOverAWritingCTE:
+    """Postgres runs an INSERT inside a SELECT's `WITH`, so ending that SELECT as a
+    read would return the row and lose the write."""
+
+    @staticmethod
+    def _writing(shape: str) -> sa.Select:
+        insert = sa.insert(Author).values(id=60, name="cte", active=True).returning(Author.id)
+        written = insert.cte("w")
+        if shape == "selected":
+            return sa.select(written.c.id)
+        if shape == "through another cte":
+            return sa.select(sa.select(written.c.id).cte("x").c.id)
+        return sa.select(sa.literal(60)).add_cte(written)
+
+    @staticmethod
+    async def _run(db: rf.Engine, read: str, statement) -> list[int]:
+        if read == "fetch_all":
+            return await db.fetch_all(statement)
+        if read == "fetch_one":
+            return [await db.fetch_one(statement)]
+        if read == "fetch_iter":
+            return [n async for n in db.fetch_iter(statement)]
+        return list((await db.execute(statement)).scalars())
+
+    @pytest.fixture(params=["asyncpg", "psycopg"])
+    async def pg(self, request, pg_dsn):
+        """`(driver, engine, written)`, where `written` counts the rows from outside."""
+        url = pg_url(pg_dsn, request.param)
+        async with engine_at(url) as db, engine_at(url) as elsewhere:
+            await seed(db)
+
+            async def written() -> int | None:
+                found = sa.select(sa.func.count()).select_from(Author).where(Author.id == 60)
+                return await elsewhere.fetch_one(found)
+
+            yield request.param, db, written
+
+    @pytest.mark.parametrize("read", READS)
+    async def test_it_is_committed(self, pg, read):
+        driver, db, written = pg
+        statement = self._writing("selected")
+        if (driver, read) == ("psycopg", "fetch_iter"):
+            # A stream is a server-side cursor there, which postgres refuses for a write.
+            with pytest.raises(sa.exc.DBAPIError, match="data-modifying"):
+                await self._run(db, read, statement)
+            assert await written() == 0
+            return
+        assert await self._run(db, read, statement) == [60]
+        assert await written() == 1
+
+    @pytest.mark.parametrize("shape", ["through another cte", "beside the select"])
+    async def test_wherever_the_statement_holds_it(self, pg, shape):
+        _driver, db, written = pg
+        assert await db.fetch_all(self._writing(shape)) == [60]
+        assert await written() == 1
+
+    async def test_prepared(self, pg):
+        _driver, db, written = pg
+        assert await db.fetch_all(db.prepare(self._writing("selected"))) == [60]
+        assert await written() == 1

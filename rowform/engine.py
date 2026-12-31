@@ -71,6 +71,8 @@ class Engine:
         self.observer = observer
         # Keyed by Core's compiled statement, so a shape goes when Core evicts it.
         self._plans: weakref.WeakKeyDictionary[Any, dict[Any, _Shape]] = weakref.WeakKeyDictionary()
+        #: Connections on which a SELECT wrote through a CTE; see `_oneshot`.
+        self._writing: weakref.WeakSet[AsyncConnection] = weakref.WeakSet()
         self._root = _hook(engine.sync_engine)
 
     @property
@@ -267,12 +269,10 @@ class Engine:
 
     async def execute(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
         """Run a statement on a connection of its own and return a SQLAlchemy `Result`.
-        Anything but a SELECT is committed, an executemany too.
+        Anything that writes is committed, an executemany too.
         """
-        commit = isinstance(parameters, (list, tuple)) or not getattr(
-            _statement(statement), "is_select", False
-        )
-        async with self.sa_engine.begin() if commit else self.sa_engine.connect() as sa_conn:
+        many = isinstance(parameters, (list, tuple))
+        async with self._oneshot(statement, commit=many) as sa_conn:
             return await Connection(self, sa_conn).execute(statement, parameters, **params)
 
     async def scalar(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
@@ -394,14 +394,21 @@ class Engine:
         return wrapped
 
     @asynccontextmanager
-    async def _oneshot(self, statement: Any) -> AsyncIterator[AsyncConnection]:
-        """A one-shot's own connection: committed unless the statement is a SELECT,
-        which ends in the pool's rollback.
+    async def _oneshot(
+        self, statement: Any, *, commit: bool = False
+    ) -> AsyncIterator[AsyncConnection]:
+        """A one-shot's own connection: committed if the statement writes. A read ends in
+        the pool's rollback, on which psycopg drops the prepared statements a migration
+        may have made stale.
         """
-        engine = self.sa_engine
-        cm = engine.connect() if getattr(statement, "is_select", False) else engine.begin()
-        async with cm as sa_conn:
+        if commit or not getattr(_statement(statement), "is_select", False):
+            async with self.sa_engine.begin() as sa_conn:
+                yield sa_conn
+            return
+        async with self.sa_engine.connect() as sa_conn:
             yield sa_conn
+            if sa_conn in self._writing:
+                await sa_conn.commit()
 
     # --- shared plumbing ----------------------------------------------------
 
@@ -423,6 +430,12 @@ class Engine:
                 result = await sa_conn.execute(statement, parameters)
         finally:
             _RUNNING.reset(token)
+        if getattr(statement, "is_select", False):
+            # Postgres runs an INSERT in a SELECT's `WITH`. Read off Core's cached compile:
+            # walking the statement for one costs every read several percent.
+            ctes = _context(result).compiled.ctes
+            if ctes and any(cte.element.is_dml for cte in ctes):
+                self._writing.add(sa_conn)
         return result, run, statement
 
     async def _fetch(self, sa_conn: AsyncConnection, statement: Any, params: Any) -> list[Any]:
