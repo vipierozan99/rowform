@@ -13,16 +13,16 @@ from __future__ import annotations
 
 import contextvars
 from collections.abc import Sequence
-from contextlib import aclosing
-from typing import TYPE_CHECKING, Any, TypeVar, overload
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Select
 from sqlalchemy.ext.asyncio import AsyncResult, AsyncScalarResult
 from sqlalchemy.util import await_only
 
 from . import result as _result
 from .errors import ConfigurationError, StatementError
-from .query import CoreQuery, _one_row, _require_rows, _returns_rows
+from .query import _require_rows, _returns_rows
+from .reads import Reads
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -30,15 +30,7 @@ if TYPE_CHECKING:
     from sqlalchemy.engine import Result, ScalarResult
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncTransaction
 
-# One type variable per selected entity — the same per-arity overloads the engine
-# carries, because the hot track's exact typing is half of why it exists.
-R = TypeVar("R")
-R2 = TypeVar("R2")
-R3 = TypeVar("R3")
-R4 = TypeVar("R4")
-
-
-class Connection:
+class Connection(Reads):
     """rowform over `sa_connection`, an `AsyncConnection` from the engine `engine`
     wraps (or an `execution_options()` copy of it): `Connection(db, await
     session.connection())` reads inside a session's transaction. Flush the session
@@ -56,6 +48,9 @@ class Connection:
         self._engine = engine
         #: SQLAlchemy's connection; its transaction is the caller's.
         self.sa_connection = sa_connection
+
+    def _on(self, statement: Any) -> nullcontext[AsyncConnection]:
+        return nullcontext(self.sa_connection)
 
     def _options(self) -> Any:
         """The connection's execution options, read per COPY: the caller can change
@@ -182,106 +177,6 @@ class Connection:
         self, statement: Any, parameters: Any = None, *, chunk: int = 1000, **params: Any
     ) -> AsyncScalarResult[Any]:
         return (await self.stream(statement, parameters, chunk=chunk, **params)).scalars()
-
-    # --- hot track -----------------------------------------------------------
-
-    @overload
-    async def fetch_all(self, statement: CoreQuery[R], **params: Any) -> list[R]: ...
-
-    @overload
-    async def fetch_all(self, statement: Select[R], **params: Any) -> list[R]: ...
-
-    @overload
-    async def fetch_all(self, statement: Select[R, R2], **params: Any) -> list[tuple[R, R2]]: ...
-
-    @overload
-    async def fetch_all(
-        self, statement: Select[R, R2, R3], **params: Any
-    ) -> list[tuple[R, R2, R3]]: ...
-
-    @overload
-    async def fetch_all(
-        self, statement: Select[R, R2, R3, R4], **params: Any
-    ) -> list[tuple[R, R2, R3, R4]]: ...
-
-    @overload
-    async def fetch_all(self, statement: Any, **params: Any) -> list[Any]: ...
-
-    async def fetch_all(self, statement: Any, **params: Any) -> Any:
-        """Hydrated rows, with no `Result` and no `Row` between them and you. One
-        selected entity yields that entity; two or more yield a tuple (`planner.py`).
-        """
-        return await self._engine._fetch(self.sa_connection, _require_rows(statement), params)
-
-    @overload
-    async def fetch_one(self, statement: CoreQuery[R], **params: Any) -> R | None: ...
-
-    @overload
-    async def fetch_one(self, statement: Select[R], **params: Any) -> R | None: ...
-
-    @overload
-    async def fetch_one(self, statement: Select[R, R2], **params: Any) -> tuple[R, R2] | None: ...
-
-    @overload
-    async def fetch_one(
-        self, statement: Select[R, R2, R3], **params: Any
-    ) -> tuple[R, R2, R3] | None: ...
-
-    @overload
-    async def fetch_one(
-        self, statement: Select[R, R2, R3, R4], **params: Any
-    ) -> tuple[R, R2, R3, R4] | None: ...
-
-    @overload
-    async def fetch_one(self, statement: Any, **params: Any) -> Any: ...
-
-    async def fetch_one(self, statement: Any, **params: Any) -> Any:
-        """The first row, or None — narrowed to `LIMIT 1` where that is safe."""
-        rows = await self.fetch_all(_one_row(statement), **params)
-        return rows[0] if rows else None
-
-    @overload
-    def fetch_iter(
-        self, statement: CoreQuery[R], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[R]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Select[R], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[R]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Select[R, R2], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[tuple[R, R2]]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Select[R, R2, R3], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[tuple[R, R2, R3]]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Select[R, R2, R3, R4], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[tuple[R, R2, R3, R4]]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Any, *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[Any]: ...
-
-    def fetch_iter(self, statement: Any, *, chunk: int = 1000, **params: Any) -> Any:
-        """`Engine.fetch_iter` on this connection."""
-        return self._fetch_iter(statement, chunk, params)
-
-    async def _fetch_iter(
-        self, statement: Any, chunk: int, params: dict[str, Any]
-    ) -> AsyncIterator[Any]:
-        async with aclosing(
-            self._engine._iterate(statement, chunk, params, self.sa_connection)
-        ) as rows:
-            async for row in rows:
-                yield row
 
     # --- extensions ----------------------------------------------------------
 

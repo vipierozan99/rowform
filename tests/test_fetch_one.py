@@ -93,12 +93,12 @@ class TestUnit:
         ],
     )
     def test_limited_statements_are_returned_unchanged(self, statement):
-        from rowform.engine import _one_row
+        from rowform.query import _one_row
 
         assert _one_row(statement) is statement
 
     def test_an_unlimited_select_gains_a_limit(self):
-        from rowform.engine import _one_row
+        from rowform.query import _one_row
 
         statement = sa.select(Author)
         narrowed = _one_row(statement)
@@ -108,6 +108,12 @@ class TestUnit:
 
     def test_a_core_query_passes_through(self):
         query = rowform.CoreQuery(sa.select(Author), aiosqlite.dialect())
-        from rowform.engine import _one_row
+        from rowform.query import _one_row
 
         assert _one_row(query) is query
+
+
+async def test_sharing_the_reads_leaves_a_connection_slotted(sqlite_engine):
+    """A base class without `__slots__` would give every connection a `__dict__`."""
+    async with sqlite_engine.connect() as conn:
+        assert not hasattr(conn, "__dict__")

@@ -121,6 +121,18 @@ async def reads() -> None:
         list[tuple[Author, Book, str]],
     )
 
+    # However many: past four it used to decay to `Any`.
+    five = sa.select(Author.id, Author.name, Author.active, Author.born, Book.title)
+    assert_type(
+        await engine.fetch_all(five), "list[tuple[int, str, bool, dt.date | None, str]]"
+    )
+    assert_type(
+        await engine.fetch_one(five), "tuple[int, str, bool, dt.date | None, str] | None"
+    )
+    assert_type(
+        engine.prepare(five), "rf.CoreQuery[tuple[int, str, bool, dt.date | None, str]]"
+    )
+
     # A hoisted query keeps its row type.
     hoisted = engine.prepare(sa.select(Author).where(Author.id > sa.bindparam("floor")))
     assert_type(await engine.fetch_all(hoisted, floor=3), list[Author])
@@ -230,8 +242,6 @@ async def scopes() -> None:
         async for author in conn.fetch_iter(sa.select(Author), chunk=100):
             assert_type(author, Author)
 
-        # The connection track carries the same per-arity overloads as the engine,
-        # up to four selected entities (F3).
         async for triple in conn.fetch_iter(sa.select(Author, Book, Author.name)):
             assert_type(triple, tuple[Author, Book, str])
 
@@ -302,15 +312,6 @@ assert_type(review.body, str)
 
 # --- what is deliberately Any ----------------------------------------------
 async def wide() -> None:
-    # Past four selected entities the row degrades, rather than growing
-    # overloads without end.
-    assert_type(
-        await engine.fetch_all(
-            sa.select(Author.id, Author.name, Author.active, Author.born, Book.title)
-        ),
-        list[Any],
-    )
-
     # A write's result is the driver's own answer — an int on sqlite and
     # psycopg, a status string on asyncpg — so it is not normalised.
     assert_type(await engine.execute(sa.insert(Author.__table__)), Any)

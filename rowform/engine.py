@@ -15,9 +15,9 @@ import sys
 import warnings
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from time import perf_counter
-from typing import Any, TypeVar, overload
+from typing import Any, overload
 
 import sqlalchemy as sa
 from sqlalchemy import Select, event
@@ -31,7 +31,8 @@ from .connection import _RUNNING, Connection, _partitions, _Run
 from .drivers import Driver, driver_for
 from .errors import ConfigurationError, UncacheableStatementWarning
 from .planner import models_selected, plan
-from .query import CoreQuery, _one_row, _require_rows, _statement
+from .query import CoreQuery, _statement
+from .reads import R2, R, Reads, Ts
 from .result import keys_for
 
 #: Called after every statement with the SQL, the round-trip seconds, the row
@@ -41,14 +42,7 @@ from .result import keys_for
 Observer = Callable[[str, float, "int | None", "CacheStats | None"], None]
 
 
-# One type variable per selected entity: `Select` is parameterised by a tuple.
-R = TypeVar("R")
-R2 = TypeVar("R2")
-R3 = TypeVar("R3")
-R4 = TypeVar("R4")
-
-
-class Engine:
+class Engine(Reads):
     """rowform's row layer over a SQLAlchemy `AsyncEngine`."""
 
     def __init__(
@@ -71,7 +65,7 @@ class Engine:
         self.observer = observer
         # Keyed by Core's compiled statement, so a shape goes when Core evicts it.
         self._plans: weakref.WeakKeyDictionary[Any, dict[Any, _Shape]] = weakref.WeakKeyDictionary()
-        #: Connections on which a SELECT wrote through a CTE; see `_oneshot`.
+        #: Connections on which a SELECT wrote through a CTE; see `_on`.
         self._writing: weakref.WeakSet[AsyncConnection] = weakref.WeakSet()
         self._root = _hook(engine.sync_engine)
 
@@ -85,19 +79,17 @@ class Engine:
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.sa_engine.url!r}>"
 
+    @property
+    def _engine(self) -> Engine:
+        return self
+
     # --- statements ---------------------------------------------------------
 
     @overload
     def prepare(self, statement: Select[R]) -> CoreQuery[R]: ...
 
     @overload
-    def prepare(self, statement: Select[R, R2]) -> CoreQuery[tuple[R, R2]]: ...
-
-    @overload
-    def prepare(self, statement: Select[R, R2, R3]) -> CoreQuery[tuple[R, R2, R3]]: ...
-
-    @overload
-    def prepare(self, statement: Select[R, R2, R3, R4]) -> CoreQuery[tuple[R, R2, R3, R4]]: ...
+    def prepare(self, statement: Select[R, R2, *Ts]) -> CoreQuery[tuple[R, R2, *Ts]]: ...
 
     @overload
     def prepare(self, statement: Any) -> CoreQuery[Any]: ...
@@ -115,156 +107,6 @@ class Engine:
         """How many statement shapes are held: one per statement Core has cached."""
         return sum(len(per) for per in self._plans.values())
 
-    # --- reads --------------------------------------------------------------
-
-    @overload
-    async def fetch_all(self, statement: CoreQuery[R], **params: Any) -> list[R]: ...
-
-    @overload
-    async def fetch_all(self, statement: Select[R], **params: Any) -> list[R]: ...
-
-    @overload
-    async def fetch_all(self, statement: Select[R, R2], **params: Any) -> list[tuple[R, R2]]: ...
-
-    @overload
-    async def fetch_all(
-        self, statement: Select[R, R2, R3], **params: Any
-    ) -> list[tuple[R, R2, R3]]: ...
-
-    @overload
-    async def fetch_all(
-        self, statement: Select[R, R2, R3, R4], **params: Any
-    ) -> list[tuple[R, R2, R3, R4]]: ...
-
-    @overload
-    async def fetch_all(self, statement: Any, **params: Any) -> list[Any]: ...
-
-    async def fetch_all(self, statement: Any, **params: Any) -> Any:
-        """Hydrated rows. `**params` supplies the statement's `bindparam()` values.
-
-        The statement decides the row: one selected entity yields that entity
-        (`select(User)` -> `User`, `select(User.name)` -> `str`); two or more yield a
-        tuple. The overloads say the same by arity, which is the most a checker can
-        tell; past four entities the row is `Any`. A one-shot runs on a connection of its
-        own, committed if it writes.
-        """
-        statement = _require_rows(statement)
-        async with self._oneshot(statement) as sa_conn:
-            return await self._fetch(sa_conn, statement, params)
-
-    @overload
-    def fetch_iter(
-        self, statement: CoreQuery[R], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[R]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Select[R], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[R]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Select[R, R2], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[tuple[R, R2]]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Select[R, R2, R3], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[tuple[R, R2, R3]]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Select[R, R2, R3, R4], *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[tuple[R, R2, R3, R4]]: ...
-
-    @overload
-    def fetch_iter(
-        self, statement: Any, *, chunk: int = ..., **params: Any
-    ) -> AsyncIterator[Any]: ...
-
-    def fetch_iter(self, statement: Any, *, chunk: int = 1000, **params: Any) -> Any:
-        """The same rows as `fetch_all`, `chunk` at a time, through Core's stream.
-        The connection is held for the whole iteration; leaving the `async for` early
-        closes the cursor.
-        """
-        return self._iterate(statement, chunk, params, None)
-
-    async def _iterate(
-        self, statement: Any, chunk: int, params: dict[str, Any], sa_conn: Any
-    ) -> AsyncGenerator[Any, None]:
-        """Shared by `Engine.fetch_iter` and `Connection.fetch_iter`; no `sa_conn`
-        means a connection of its own."""
-        if chunk < 1:
-            raise ConfigurationError(f"chunk must be at least 1, got {chunk}")
-        statement = _require_rows(statement)
-        if sa_conn is not None:
-            async with aclosing(self._stream_rows(sa_conn, statement, params, chunk)) as rows:
-                async for row in rows:
-                    yield row
-            return
-        async with (
-            self._oneshot(statement) as own,
-            aclosing(self._stream_rows(own, statement, params, chunk)) as rows,
-        ):
-            async for row in rows:
-                yield row
-
-    async def _stream_rows(
-        self, sa_conn: AsyncConnection, statement: Any, params: dict[str, Any], chunk: int
-    ) -> AsyncGenerator[Any, None]:
-        result, run, statement = await self._execute(
-            sa_conn, statement, params or None, stream=chunk
-        )
-        try:
-            shape = self._shape(statement, result)
-        except BaseException:
-            await result.close()
-            raise
-        total = 0
-        try:
-            async for part in _partitions(run, result, chunk):
-                total += len(part)
-                for row in shape.hydrate(part):
-                    yield row
-        finally:
-            await result.close()
-            # One call per stream, rows actually delivered; in `finally` so an
-            # abandoned iteration is still reported.
-            self._observe(run, total, result)
-
-    @overload
-    async def fetch_one(self, statement: CoreQuery[R], **params: Any) -> R | None: ...
-
-    @overload
-    async def fetch_one(self, statement: Select[R], **params: Any) -> R | None: ...
-
-    @overload
-    async def fetch_one(self, statement: Select[R, R2], **params: Any) -> tuple[R, R2] | None: ...
-
-    @overload
-    async def fetch_one(
-        self, statement: Select[R, R2, R3], **params: Any
-    ) -> tuple[R, R2, R3] | None: ...
-
-    @overload
-    async def fetch_one(
-        self, statement: Select[R, R2, R3, R4], **params: Any
-    ) -> tuple[R, R2, R3, R4] | None: ...
-
-    @overload
-    async def fetch_one(self, statement: Any, **params: Any) -> Any: ...
-
-    async def fetch_one(self, statement: Any, **params: Any) -> Any:
-        """The first row, or None, shaped as `fetch_all` shapes it.
-
-        Narrowed to `LIMIT 1` where that is safe (`_one_row`). For one column of the
-        row, narrow the statement with `with_only_columns` instead.
-        """
-        statement = _require_rows(_one_row(statement))
-        async with self._oneshot(statement) as sa_conn:
-            rows = await self._fetch(sa_conn, statement, params)
-        return rows[0] if rows else None
-
     # --- writes -------------------------------------------------------------
 
     async def execute(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
@@ -272,7 +114,7 @@ class Engine:
         Anything that writes is committed, an executemany too.
         """
         many = isinstance(parameters, (list, tuple))
-        async with self._oneshot(statement, commit=many) as sa_conn:
+        async with self._on(statement, commit=many) as sa_conn:
             return await Connection(self, sa_conn).execute(statement, parameters, **params)
 
     async def scalar(self, statement: Any, parameters: Any = None, **params: Any) -> Any:
@@ -394,7 +236,7 @@ class Engine:
         return wrapped
 
     @asynccontextmanager
-    async def _oneshot(
+    async def _on(
         self, statement: Any, *, commit: bool = False
     ) -> AsyncIterator[AsyncConnection]:
         """A one-shot's own connection: committed if the statement writes. A read ends in
@@ -444,6 +286,29 @@ class Engine:
         rows = result.all()
         self._observe(run, len(rows), result)
         return shape.hydrate(rows)
+
+    async def _stream_rows(
+        self, sa_conn: AsyncConnection, statement: Any, params: dict[str, Any], chunk: int
+    ) -> AsyncGenerator[Any, None]:
+        result, run, statement = await self._execute(
+            sa_conn, statement, params or None, stream=chunk
+        )
+        try:
+            shape = self._shape(statement, result)
+        except BaseException:
+            await result.close()
+            raise
+        total = 0
+        try:
+            async for part in _partitions(run, result, chunk):
+                total += len(part)
+                for row in shape.hydrate(part):
+                    yield row
+        finally:
+            await result.close()
+            # One call per stream, rows actually delivered; in `finally` so an
+            # abandoned iteration is still reported.
+            self._observe(run, total, result)
 
     def _shape(self, statement: Any, result: Any) -> _Shape:
         """How rows of `statement` hydrate, kept per compiled statement Core cached
