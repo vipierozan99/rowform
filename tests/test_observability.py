@@ -146,6 +146,51 @@ class TestObserver:
         # What was delivered, not what the statement would have produced.
         assert delivered == 1
 
+    async def test_a_statement_that_raises_is_not_reported(self, engine):
+        """`Observer` has no way to carry an error; Core's `handle_error` event does,
+        and hears a rowform statement as it hears any other."""
+        seen: list[tuple] = []
+        failed: list[str | None] = []
+        engine.observer = lambda *call: seen.append(call)
+        event.listen(
+            engine.sa_engine.sync_engine,
+            "handle_error",
+            lambda context: failed.append(context.statement),
+        )
+        missing = sa.select(sa.column("nope")).select_from(Author.__table__)
+        taken = sa.insert(Author.__table__).values(id=1, name="taken", active=True)
+
+        with pytest.raises(sa.exc.DBAPIError):
+            await engine.fetch_all(missing)
+        with pytest.raises(sa.exc.DBAPIError):
+            _ = [row async for row in engine.fetch_iter(missing)]
+        with pytest.raises(sa.exc.IntegrityError):
+            await engine.execute(taken)
+
+        assert seen == []
+        assert [sql.split()[0] for sql in failed if sql] == ["SELECT", "SELECT", "INSERT"]
+
+    async def test_a_copy_that_raises_is_not_reported(self, pg_engine):
+        seen: list[tuple] = []
+        pg_engine.observer = lambda *call: seen.append(call)
+        with pytest.raises(sa.exc.IntegrityError):
+            await pg_engine.copy_in(Author.__table__, [{"id": 1, "name": "x", "active": True}])
+        assert seen == []
+
+    async def test_a_stream_that_raises_part_way_reports_what_it_delivered(self, pg_engine):
+        """The statement itself succeeded; a later fetch did not. The adapter fetches 50
+        rows at a time, so the failure sits well past the first; asyncpg's error in a fetch is unwrapped,
+        as in Core."""
+        seen: list[tuple] = []
+        pg_engine.observer = lambda *call: seen.append(call)
+        series = sa.func.generate_series(1, 200).column_valued("n")
+        delivered: list[int] = []
+        with pytest.raises(Exception, match="division by zero"):
+            async for n in pg_engine.fetch_iter(sa.select(1000 / (150 - series)), chunk=10):
+                delivered.append(n)
+        assert delivered
+        assert [rows for _sql, _seconds, rows, _cache in seen] == [len(delivered)]
+
     async def test_it_can_be_passed_to_the_constructor(self, sqlite_path):
         seen: list[tuple[str, float, int | None]] = []
         async with sqlite_db(sqlite_path, observer=lambda *c: seen.append(c)) as db:
