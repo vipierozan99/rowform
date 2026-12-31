@@ -193,3 +193,44 @@ class TestBothPostgresDrivers:
             assert raised.value.statement == "COPY t_authors (id, name, active)"
             assert await db.fetch_all(sa.select(Author.id).where(Author.id == 90)) == []
 
+
+@pytest.mark.parametrize("driver", ["asyncpg", "psycopg"])
+class TestOnADeadConnection:
+    """Core never sees a COPY's error, so rowform must retire the connection itself; a
+    pool of one hands it straight back out otherwise."""
+
+    ROW = [{"id": 90, "name": "x", "active": True}]
+
+    @pytest.fixture
+    async def doomed(self, pg_dsn, driver):
+        """`(engine, kill)`: `kill` terminates the backend of the engine's only
+        connection, from another one."""
+        url = pg_url(pg_dsn, driver)
+        async with engine_at(url, pool_size=1, max_overflow=0) as db, engine_at(url) as admin:
+            await seed(db)
+            pid = await db.fetch_one(sa.select(sa.func.pg_backend_pid()))
+
+            async def kill() -> None:
+                assert await admin.fetch_one(sa.select(sa.func.pg_terminate_backend(pid)))
+
+            yield db, kill
+
+    async def test_killed_inside_the_transaction(self, doomed):
+        db, kill = doomed
+        with pytest.raises(sa.exc.DBAPIError, match="COPY t_authors") as raised:
+            async with db.begin() as conn:
+                await conn.fetch_all(sa.select(Author))
+                await kill()
+                await conn.copy_in(Author.__table__, self.ROW)
+        assert raised.value.connection_invalidated
+        assert len(await db.fetch_all(sa.select(Author))) == 4
+
+    async def test_killed_while_idle_in_the_pool(self, doomed):
+        """COPY is then the first thing sent; on asyncpg the transaction's `BEGIN`
+        fails before it."""
+        db, kill = doomed
+        await kill()
+        with pytest.raises(sa.exc.DBAPIError, match="COPY t_authors") as raised:
+            await db.copy_in(Author.__table__, self.ROW)
+        assert raised.value.connection_invalidated
+        assert len(await db.fetch_all(sa.select(Author))) == 4

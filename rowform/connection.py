@@ -194,7 +194,6 @@ class Connection(Reads):
         conn = self.sa_connection
         if not conn.in_transaction():
             await conn.begin()
-        await engine.driver.enter_transaction(conn)
         dbapi_connection = (await conn.get_raw_connection()).dbapi_connection
         native = engine.driver.native(dbapi_connection)
         try:

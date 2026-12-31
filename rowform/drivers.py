@@ -30,11 +30,6 @@ class Driver(ABC):
         """
         return dbapi_connection.driver_connection
 
-    async def enter_transaction(self, sa_conn: Any) -> None:
-        """Put the driver connection inside the transaction SQLAlchemy opened on
-        `sa_conn`. Default: nothing — it already is, except on asyncpg.
-        """
-
     def on_cancelled(self, dbapi_connection: Any, cursor: Any) -> None:
         """Called in Core's greenlet, from its error hook, when a rowform statement is
         cancelled and before Core invalidates the connection; `cursor` is the DBAPI
@@ -91,27 +86,18 @@ class AsyncpgDriver(Driver):
     def native(self, dbapi_connection):
         return dbapi_connection
 
-    async def enter_transaction(self, sa_conn):
-        """Start the asyncpg transaction SQLAlchemy's `begin()` only promised.
-
-        SQLAlchemy's adapter starts it lazily on the first statement through its own
-        cursor, and COPY does not go through one — so without this a COPY first in its
-        transaction would not be inside it.
-        Driving the adapter's private `_transaction`/`_start_transaction` keeps its
-        `commit()`/`rollback()` in charge of ending it.
-        """
-        adapted = sa_conn.sync_connection.connection.dbapi_connection
-        if adapted._transaction is None:
-            await adapted._start_transaction()
-
     @cached_property
     def errors(self):
-        return tuple(self.dialect.loaded_dbapi._asyncpg_error_translate)
+        # The adapter's own `Error` too: it has translated what `BEGIN` raises.
+        dbapi = self.dialect.loaded_dbapi
+        return (dbapi.Error, *dbapi._asyncpg_error_translate)
 
     def translate(self, err):
         """SQLAlchemy's asyncpg adapter keeps this map; asyncpg's own errors are not DBAPI
-        ones. Every class in `errors` is a key, so the walk always finds one.
+        ones. Every other class in `errors` is a key, so the walk always finds one.
         """
+        if isinstance(err, self.dialect.loaded_dbapi.Error):
+            return err
         mapping = self.dialect.loaded_dbapi._asyncpg_error_translate
         for cls in type(err).__mro__:
             if cls in mapping:
@@ -122,7 +108,15 @@ class AsyncpgDriver(Driver):
         raise AssertionError(f"{type(err)} is not in the asyncpg error map") from err
 
     async def copy_in(self, conn, table, schema, columns, records):
-        """asyncpg's binary COPY; it encodes values with the same codecs a query would."""
+        """asyncpg's binary COPY; it encodes values with the same codecs a query would.
+
+        SQLAlchemy's adapter starts its transaction lazily, on the first statement
+        through its own cursor, which COPY is not: a COPY first in its transaction would
+        run outside it. Driving the adapter's private `_transaction` and
+        `_start_transaction` keeps its `commit()`/`rollback()` in charge of ending it.
+        """
+        if conn._transaction is None:
+            await conn._start_transaction()
         # `schema=None` stays unqualified so `search_path` resolves it, as psycopg's does.
         await conn.driver_connection.copy_records_to_table(
             table.name,
