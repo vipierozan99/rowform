@@ -317,6 +317,13 @@ class ActiveAuthor(Base):
     name: Mapped[str]
 
 
+class AuthorName(Base, partial=True):
+    __table__ = Author.__table__
+    name: Mapped[str]
+
+
+assert_type(AuthorName(name="a").name, str)
+assert_type(sa.select(AuthorName).where(Author.id == 1), sa.Select[AuthorName])
 assert_type(AuthorRow(id=1).id, int)
 assert_type(sa.select(AuthorRow), sa.Select[AuthorRow])
 assert_type(sa.select(SubqueryAuthor), sa.Select[SubqueryAuthor])

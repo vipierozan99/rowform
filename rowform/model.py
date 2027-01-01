@@ -202,10 +202,11 @@ if typing.TYPE_CHECKING:
 @dataclass_transform(field_specifiers=(mapped_column,))
 class ModelMeta(type):
     """Builds the `Table` and the dataclass from one set of `Mapped[]` annotations.
-    Class keyword arguments go to `dataclasses.dataclass`.
+    Class keyword arguments go to `dataclasses.dataclass`, except `partial=True`: the
+    model declares only some columns of its `__table__`, and selects only those.
     """
 
-    def __new__(mcls, name, bases, ns, **dc_kwargs):
+    def __new__(mcls, name, bases, ns, *, partial=False, **dc_kwargs):
         # A slots rebuild re-enters here; let it through or the build runs twice.
         if _BUILT in ns:
             return super().__new__(mcls, name, bases, ns)
@@ -218,10 +219,16 @@ class ModelMeta(type):
         probe = super().__new__(mcls, name, bases, dict(ns))
         specs = _collect_specs(probe, bases, ns)
         selectable = ns.get("__table__")
+        if partial and not isinstance(selectable, sa.Table):
+            raise DeclarationError(
+                f"{name}: partial=True is for a model over an existing Table or view, "
+                f"given as __table__. A model with a __tablename__ creates its table, so "
+                f"it declares every column; a subquery or CTE selects its own."
+            )
         if selectable is None:
             fields = _build_fields(probe, specs)
         else:
-            fields = _fields_over(name, ns, specs, selectable)
+            fields = _fields_over(name, ns, specs, selectable, partial)
 
         abstract = selectable is None and (
             ns.get("__abstract__", False) or "__tablename__" not in ns
@@ -284,6 +291,7 @@ class ModelMeta(type):
         # `dataclasses`' default probe above never sees a Column.
         built.__columns__ = columns
         built.__column_order__ = tuple(columns)
+        built.__rowform_partial__ = partial
         return built
 
     if typing.TYPE_CHECKING:
@@ -436,11 +444,12 @@ def _build_fields(cls: type, specs: dict[str, _Spec]) -> dict[str, _Field]:
 
 
 def _fields_over(
-    name: str, ns: dict[str, Any], specs: dict[str, _Spec], selectable: Any
+    name: str, ns: dict[str, Any], specs: dict[str, _Spec], selectable: Any, partial: bool
 ) -> dict[str, _Field]:
     """Fields over the columns of `__table__`, a view or subquery declared elsewhere.
-    It owns the columns, so every one must be declared (a `select()` of it expands to
-    all of them), and `mapped_column()` may only rename or set dataclass options.
+    It owns the columns, so every one must be declared unless the model is `partial` (a
+    `select()` of it expands to all of them), and `mapped_column()` may only rename or
+    set dataclass options.
 
     An inherited one may say more: a mixin shared with ordinary models needs its types
     and foreign keys for their tables, and here the column is still `__table__`'s.
@@ -481,10 +490,15 @@ def _fields_over(
         )
     declared = {field.column.key for field in fields.values()}
     undeclared = [column.key for column in available if column.key not in declared]
-    if undeclared:
+    if undeclared and not partial:
+        hint = (
+            f". To select only the declared ones: `class {name}(..., partial=True)`"
+            if isinstance(selectable, sa.Table)
+            else ""
+        )
         raise DeclarationError(
             f"{name} does not declare {undeclared} of its __table__; a select() of it "
-            f"returns every column, so each needs a field"
+            f"returns every column, so each needs a field{hint}"
         )
     return fields
 
@@ -534,9 +548,16 @@ class Base(metaclass=ModelMeta):
 def _yielding(model: type[Any], from_clause: Any) -> Any:
     """`from_clause` annotated as yielding rows of `model`, as the ORM marks a mapper's
     table: equal to the original, sharing its columns, and with the model in Core's
-    cache key.
+    cache key. For a partial model, selecting it expands to the declared columns; `.c`
+    stays whole, as Core resolves joins and the values of a write by it.
     """
-    return from_clause._annotate({MODEL_KEY: model})
+    entity = from_clause._annotate({MODEL_KEY: model})
+    declared = type.__getattribute__(model, "__columns__").values()
+    # Not where the columns are already exact (`alias(of=)`): a copy Core makes of that
+    # clause gets new columns, which these would not follow.
+    if type.__getattribute__(model, "__rowform_partial__") and len(declared) < len(entity.c):
+        entity.__dict__["_select_iterable"] = tuple(entity.c[col.key] for col in declared)
+    return entity
 
 
 def model_for(from_clause: Any) -> type[Any] | None:

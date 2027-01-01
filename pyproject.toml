@@ -54,6 +54,8 @@ classifiers = [
 # `ClauseElement._annotate` and that an annotation is part of the cache key (telling a
 # model from the others over its table, pinned by
 # `tests/test_shared_table.py::TestIdentity::test_a_model_has_one_stable_cache_key_of_its_own`),
+# `FromClause._select_iterable`, shadowed on that annotated copy (a partial model
+# selecting only its columns, pinned by `tests/test_partial_model.py`),
 # `TypeEngine._cached_bind_processor` (COPY's values, pinned by
 # `tests/test_copy_in.py::TestItMatchesExecutemany`),
 # `OptionEngine._proxied` (the engine check in `rf.Connection`, pinned by

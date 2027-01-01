@@ -65,6 +65,8 @@ def plan(stmt: Any, compiled: Any = None) -> Plan:
         matched = None
         if index in entity_starts:
             matched = _match_model(entity_starts[index], columns, index, nullable_froms)
+            if matched is None:
+                _refuse_widened_partial(entity_starts[index])
         if matched is None:
             entities.append(("column", columns[index]))
             index += 1
@@ -91,7 +93,7 @@ def _match_model(
 
     declared = type.__getattribute__(model, "__columns__")
     width = len(declared)
-    if index + width > len(columns):
+    if width != len(list(from_clause._select_iterable)):
         return None
 
     # By key, in the selected order: an alias proxies the table's columns under the
@@ -105,6 +107,19 @@ def _match_model(
         pairs.append((attr, column))
 
     return ("model", model, pairs, from_clause in nullable_froms), width
+
+
+def _refuse_widened_partial(from_clause: Any) -> None:
+    """Raise where a partial model is selected but not its columns alone: Core rebuilds
+    the clause without the narrowing in its own `alias()`, and when unpickling.
+    """
+    model = model_for(from_clause)
+    if model is not None and type.__getattribute__(model, "__rowform_partial__"):
+        raise PlanError(
+            f"this statement selects every column of {model.__name__}'s table, and "
+            f"{model.__name__} is partial. Use `rf.alias({model.__name__})` rather than "
+            f"SQLAlchemy's alias, and build the statement rather than unpickling it."
+        )
 
 
 def _selected(stmt: Any) -> list[Any]:
@@ -123,7 +138,7 @@ def _selected(stmt: Any) -> list[Any]:
         if isinstance(element, TextClause):
             columns.append(element)
         elif isinstance(element, FromClause):
-            columns.extend(next(remaining) for _ in element.exported_columns)
+            columns.extend(next(remaining) for _ in element._select_iterable)
         else:
             columns.append(next(remaining))
     return columns
@@ -171,7 +186,7 @@ def _entity_starts(stmt: Any) -> dict[int, Any]:
     for element in _own_raw(stmt):
         if isinstance(element, FromClause):
             starts[index] = element
-            index += len(list(element.exported_columns))
+            index += len(list(element._select_iterable))
         else:
             index += 1
     return starts
