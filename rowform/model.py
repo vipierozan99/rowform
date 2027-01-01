@@ -174,6 +174,16 @@ def _sa_type(py_type: Any, type_map: dict[Any, Any]) -> sa.types.TypeEngine[Any]
     )
 
 
+if typing.TYPE_CHECKING:
+
+    class _OwnTable:
+        """Types `Model.__table__`. A descriptor with no `__set__`, so that pyright lets
+        a `__table__` set in the class body win, as it does at runtime.
+        """
+
+        def __get__(self, model: Any, metacls: Any) -> sa.Table: ...
+
+
 @dataclass_transform(field_specifiers=(mapped_column,))
 class ModelMeta(type):
     """Builds the `Table` and the dataclass from one set of `Mapped[]` annotations.
@@ -260,6 +270,11 @@ class ModelMeta(type):
         built.__columns__ = columns
         built.__column_order__ = tuple(columns)
         return built
+
+    if typing.TYPE_CHECKING:
+        # On `Base` it would be a declared type that every `__table__ = <FromClause>`
+        # must match. Here an ordinary model's is a `Table` and no class body is checked.
+        __table__: ClassVar[_OwnTable]
 
     # Runtime only: to the checker `User.id` already resolves through `Mapped.__get__`,
     # and a `__getattribute__ -> Any` would make `User.typo` valid.
@@ -492,7 +507,6 @@ class Base(metaclass=ModelMeta):
 
     if typing.TYPE_CHECKING:
         # ClassVar is load-bearing: a bare annotation would become a dataclass field.
-        __table__: ClassVar[sa.Table]
         __tablename__: ClassVar[str]
         __columns__: ClassVar[dict[str, sa.Column[Any]]]
         __column_order__: ClassVar[tuple[str, ...]]

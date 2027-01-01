@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.orm import InstrumentedAttribute, Mapped
+from sqlalchemy.orm import DeclarativeBase, InstrumentedAttribute, Mapped, mapped_column
 
 import rowform as rf
 
@@ -278,12 +278,59 @@ assert_type(Base.metadata, sa.MetaData)
 assert_type(Author.__table__, sa.Table)
 
 
+# A model over something declared elsewhere needs no `ClassVar[...]` annotation and no
+# ignore, whatever kind of FromClause it is.
+class OrmBase(DeclarativeBase):
+    pass
+
+
+class OrmAuthor(OrmBase):
+    __tablename__ = "authors"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class AuthorRow(Base):
+    # `DeclarativeBase` types this one as a plain `FromClause`.
+    __table__ = OrmAuthor.__table__
+    id: Mapped[int]
+
+
+class CoreAuthor(Base):
+    __table__ = sa.Table("authors", sa.MetaData(), sa.Column("id", sa.Integer))
+    id: Mapped[int]
+
+
+class SubqueryAuthor(Base):
+    __table__ = sa.select(Author.id).subquery()
+    id: Mapped[int]
+
+
+class CteAuthor(Base):
+    __table__ = sa.select(Author.id).cte()
+    id: Mapped[int]
+
+
 class ActiveAuthor(Base):
-    # No `ClassVar[...]` annotation needed: a view is a `sa.Table`.
     __table__ = rf.view("active_authors", Base.metadata, sa.select(Author.id, Author.name))
     id: Mapped[int]
     name: Mapped[str]
 
+
+assert_type(AuthorRow(id=1).id, int)
+assert_type(sa.select(AuthorRow), sa.Select[AuthorRow])
+assert_type(sa.select(SubqueryAuthor), sa.Select[SubqueryAuthor])
+
+# An ordinary model's `__table__` is a `Table` (above); one set in the class body keeps
+# the type of what it was given. Not in mypy, which reads every one as a `Table` because
+# it prefers the metaclass's declaration; it takes the name `MYPY` to be true.
+MYPY = False
+if not MYPY:
+    assert_type(AuthorRow.__table__, sa.FromClause)
+    assert_type(SubqueryAuthor.__table__, sa.Subquery)
+    assert_type(CteAuthor.__table__, sa.CTE)
+    assert_type(ActiveAuthor.__table__, rf.View)
+assert_type(CoreAuthor.__table__, sa.Table)
 
 assert_type(rf.view("v", sa.MetaData(), sa.select(Author.id)), rf.View)
 assert_type(rf.views(Base.metadata), dict[str, rf.View])
