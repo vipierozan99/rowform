@@ -82,11 +82,26 @@ class _MappedColumn(ColumnOperators):
     and nullability once the annotations are resolved.
     """
 
-    __slots__ = ("claimed", "column", "default", "default_factory", "init", "kwargs")
+    __slots__ = (
+        "claimed",
+        "column",
+        "default",
+        "default_factory",
+        "describes_column",
+        "init",
+        "kwargs",
+        "sql_name",
+    )
 
     def __init__(self, args, kwargs, default, default_factory, init):
         self.column: sa.Column[Any] = sa.Column(*args, **kwargs)
         self.kwargs = kwargs
+        # What the author wrote, for `_fields_over`: building a model (a mixin included)
+        # fills in the column's name and type, after which it no longer says.
+        self.sql_name = self.column.name
+        self.describes_column = bool(set(kwargs) - {"default", "name"}) or any(
+            not isinstance(arg, str) for arg in args
+        )
         self.default = default
         self.default_factory = default_factory
         self.init = init
@@ -206,7 +221,7 @@ class ModelMeta(type):
         if selectable is None:
             fields = _build_fields(probe, specs)
         else:
-            fields = _fields_over(name, specs, selectable)
+            fields = _fields_over(name, ns, specs, selectable)
 
         abstract = selectable is None and (
             ns.get("__abstract__", False) or "__tablename__" not in ns
@@ -420,10 +435,15 @@ def _build_fields(cls: type, specs: dict[str, _Spec]) -> dict[str, _Field]:
     return fields
 
 
-def _fields_over(name: str, specs: dict[str, _Spec], selectable: Any) -> dict[str, _Field]:
+def _fields_over(
+    name: str, ns: dict[str, Any], specs: dict[str, _Spec], selectable: Any
+) -> dict[str, _Field]:
     """Fields over the columns of `__table__`, a view or subquery declared elsewhere.
     It owns the columns, so every one must be declared (a `select()` of it expands to
     all of them), and `mapped_column()` may only rename or set dataclass options.
+
+    An inherited one may say more: a mixin shared with ordinary models needs its types
+    and foreign keys for their tables, and here the column is still `__table__`'s.
     """
     if not isinstance(selectable, sa.FromClause):
         raise DeclarationError(
@@ -434,18 +454,17 @@ def _fields_over(name: str, specs: dict[str, _Spec], selectable: Any) -> dict[st
     fields: dict[str, _Field] = {}
     for field_name, spec in specs.items():
         marker = spec.marker
-        own = marker.column
-        if set(marker.kwargs) - {"default", "name"} or not own.type._isnull or own.foreign_keys:
+        if marker.describes_column and ns.get(field_name) is marker:
             raise DeclarationError(
                 f"{name}.{field_name}: a model over a selectable takes its columns from "
                 f"__table__; mapped_column() may only rename the field or set "
                 f"default/default_factory/init"
             )
         # A rename gives the SQL name; a selectable keys a renamed column by its key.
-        key = own.name or field_name
+        key = marker.sql_name or field_name
         column = (
-            next((c for c in available if c.name == own.name), None)
-            if own.name
+            next((c for c in available if c.name == marker.sql_name), None)
+            if marker.sql_name
             else available.get(field_name)
         )
         if column is None:

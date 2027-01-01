@@ -549,6 +549,148 @@ class TestModelOverASelectable:
         assert Recent.path is recent.c.slug
 
 
+class TestAMixinOverASelectable:
+    """One mixin serves ordinary and `__table__` models, whichever is declared first:
+    building the mixin's own columns must not pass for a type the author wrote.
+    """
+
+    @staticmethod
+    def table():
+        return sa.Table(
+            "t",
+            sa.MetaData(),
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("at", sa.BigInteger),
+        )
+
+    @pytest.mark.parametrize("abstract", [False, True], ids=["mixin", "abstract base"])
+    @pytest.mark.parametrize("ordinary", ["never", "before", "after"])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            None,
+            {"default": 7},
+            {"init": False, "default": 7},
+            {"type_": sa.Text},
+            {"server_default": sa.text("0")},
+            {"index": True, "nullable": False},
+        ],
+        ids=["bare", "default", "init", "type", "server_default", "index"],
+    )
+    def test_its_columns_come_from_the_table(self, abstract, ordinary, options):
+        Scratch = make_base()
+
+        class Stamped(Scratch, kw_only=True):
+            if abstract:
+                __abstract__ = True
+            at: Mapped[int]
+            if options is not None:
+                at = rf.mapped_column(**options)
+
+        def declare():
+            class Note(Stamped, kw_only=True):
+                __tablename__ = "notes"
+                id: Mapped[int] = rf.mapped_column(primary_key=True)
+
+            return Note
+
+        notes = [declare()] if ordinary == "before" else []
+        tables = [self.table(), self.table()]
+
+        class First(Stamped, kw_only=True):
+            __table__ = tables[0]
+            id: Mapped[int]
+
+        class Second(Stamped, kw_only=True):
+            __table__ = tables[1]
+            id: Mapped[int]
+
+        notes += [declare()] if ordinary == "after" else []
+        for model, table in zip((First, Second), tables, strict=True):
+            assert model.at is table.c.at
+            assert isinstance(model.at.type, sa.BigInteger)
+            if options and "default" in options:
+                assert model(id=1).at == 7
+        for note in notes:
+            assert note.at.table is note.__table__
+            stated = (options or {}).get("type_", sa.Integer)
+            assert isinstance(note.at.type, stated)
+
+    def test_a_foreign_key_is_the_ordinary_models_alone(self):
+        Scratch = make_base()
+
+        class Org(Scratch):
+            __tablename__ = "orgs"
+            id: Mapped[int] = rf.mapped_column(primary_key=True)
+
+        class Owned(Scratch):
+            at: Mapped[int] = rf.mapped_column(sa.ForeignKey("orgs.id"))
+
+        class Row(Owned):
+            __table__ = self.table()
+            id: Mapped[int]
+
+        class Doc(Owned):
+            __tablename__ = "docs"
+            id: Mapped[int] = rf.mapped_column(primary_key=True)
+
+        assert not Row.at.foreign_keys
+        (fk,) = Doc.at.foreign_keys
+        assert fk.column is Org.id
+
+    def test_a_rename_matches_by_sql_name_and_a_plain_field_by_key(self):
+        """Building the mixin's own column names it after the field, which is no rename."""
+        Scratch = make_base()
+
+        class Described(Scratch):
+            extra: Mapped[dict] = rf.mapped_column("metadata")
+            at: Mapped[int]
+
+        for _ in range(2):
+            table = sa.Table(
+                "t",
+                sa.MetaData(),
+                sa.Column("metadata", sa.JSON, key="meta"),
+                sa.Column("at_epoch", sa.Integer, key="at"),
+            )
+
+            class Row(Described):
+                __table__ = table
+
+            assert Row.extra is table.c.meta
+            assert Row.at is table.c.at
+
+    def test_a_column_the_table_lacks_is_refused(self):
+        Scratch = make_base()
+
+        class Stamped(Scratch):
+            modified: Mapped[int]
+
+        with pytest.raises(TypeError, match="has no column 'modified'"):
+
+            class Row(Stamped):
+                __table__ = self.table()
+                id: Mapped[int]
+                at: Mapped[int]
+
+    @pytest.mark.parametrize(
+        "args", [(sa.BigInteger,), (sa.ForeignKey("orgs.id"),), (sa.Identity(),)], ids=str
+    )
+    def test_the_models_own_body_still_may_not_describe_a_column(self, args):
+        """Redeclaring an inherited field makes it this class's own."""
+        Scratch = make_base()
+
+        class Stamped(Scratch):
+            at: Mapped[int]
+
+        with pytest.raises(TypeError, match="takes its columns from __table__"):
+
+            class Row(Stamped):
+                __table__ = self.table()
+                id: Mapped[int]
+                at: Mapped[int] = rf.mapped_column(*args)
+
+
 class TestMixinsAndOrder:
     def test_mixin_fields_are_inherited_as_real_columns(self):
         Scratch = make_base()

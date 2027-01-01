@@ -87,6 +87,18 @@ def test_a_model_over_a_selectable():
     assert Row(1, "x").title == "x"
 
 
+def test_a_model_over_a_selectable_inherits_from_a_mixin():
+    source = sa.table("t", sa.column("id", sa.Integer), sa.column("revision", sa.BigInteger))
+
+    class Row(Stamped):
+        __table__ = source
+        id: Mapped[int] = rf.mapped_column(default=0)
+
+    assert Row.revision is source.c.revision
+    assert Row(5) == Row(id=5)
+    assert Row(5).revision == 1
+
+
 def test_a_quoted_annotation_is_resolved():
     class Node(Base):
         __tablename__ = "nodes"
