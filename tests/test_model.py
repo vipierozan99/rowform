@@ -560,7 +560,7 @@ class TestAMixinOverASelectable:
             "t",
             sa.MetaData(),
             sa.Column("id", sa.Integer, primary_key=True),
-            sa.Column("at", sa.BigInteger),
+            sa.Column("at", sa.BigInteger, nullable=False),
         )
 
     @pytest.mark.parametrize("abstract", [False, True], ids=["mixin", "abstract base"])
@@ -650,8 +650,8 @@ class TestAMixinOverASelectable:
             table = sa.Table(
                 "t",
                 sa.MetaData(),
-                sa.Column("metadata", sa.JSON, key="meta"),
-                sa.Column("at_epoch", sa.Integer, key="at"),
+                sa.Column("metadata", sa.JSON, key="meta", nullable=False),
+                sa.Column("at_epoch", sa.Integer, key="at", nullable=False),
             )
 
             class Row(Described):

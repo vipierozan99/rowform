@@ -22,7 +22,7 @@ plain = sa.Table(
     "st_plain",
     metadata,
     sa.Column("id", sa.Integer, primary_key=True),
-    sa.Column("name", sa.String),
+    sa.Column("name", sa.String, nullable=False),
 )
 
 
@@ -257,7 +257,7 @@ class TestIdentity:
         assert keys[0] != keys[2] != keys[3] != keys[0]
 
     def test_a_table_altered_after_the_declaration_is_selected_as_altered(self):
-        table = sa.Table("late", sa.MetaData(), sa.Column("id", sa.Integer))
+        table = sa.Table("late", sa.MetaData(), sa.Column("id", sa.Integer, primary_key=True))
 
         class Late(SharedBase):
             __table__ = table

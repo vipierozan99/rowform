@@ -132,8 +132,8 @@ class TestOuterJoins:
                 sa.Column("parent_id", sa.ForeignKey("parent.id")),
                 sa.Column("text", sa.String),
             )
-            parent_id: Mapped[int]
-            text: Mapped[str]
+            parent_id: Mapped[int | None]
+            text: Mapped[str | None]
 
         _, hydrate = build(sa.select(Parent, Note).outerjoin(Note))
         [(_, missing), (_, unkeyed)] = hydrate([(1, None, None), (1, None, "x")])

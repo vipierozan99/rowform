@@ -37,6 +37,7 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.sql.operators import ColumnOperators
 
 from .errors import DeclarationError
+from .view import View
 
 # Where a model is recorded: in the `.info` of the `Table` it declared, and as an
 # annotation on what selecting the model selects. Never on a from clause it only sits
@@ -481,6 +482,10 @@ def _fields_over(
                 f"{name}.{field_name}: __table__ has no column {key!r}; it has "
                 f"{list(available.keys())}"
             )
+        # Only a table states its types: a view's or subquery's may be Core's guess at an
+        # expression, as `sum()` of a BIGINT is a Decimal on postgres.
+        if isinstance(selectable, sa.Table) and not isinstance(selectable, View):
+            _require_matching(f"{name}.{field_name}", spec, column)
         fields[field_name] = _Field(
             spec.py_type | None if spec.nullable else spec.py_type,
             column,
@@ -501,6 +506,64 @@ def _fields_over(
             f"returns every column, so each needs a field{hint}"
         )
     return fields
+
+
+def _require_matching(where: str, spec: _Spec, column: sa.ColumnElement[Any]) -> None:
+    """Refuse an annotation the column's values cannot satisfy. What cannot be told (JSON,
+    a `TypeDecorator`, any type not SQLAlchemy's own) passes.
+    """
+    accepted = _classes(spec.py_type)
+    if accepted is None:
+        return
+    shown = f"Mapped[{getattr(spec.py_type, '__name__', spec.py_type)}]"
+    actual = _value_class(column.type)
+    if actual is not None and not issubclass(actual, accepted):
+        raise DeclarationError(
+            f"{where} is {shown}, but column {column.key!r} is {column.type!r}, whose "
+            f"values are {actual.__name__}"
+        )
+    # A `TypeDecorator` may turn NULL into a value.
+    decorated = isinstance(column.type, sa.TypeDecorator)
+    if getattr(column, "nullable", False) and not spec.nullable and not decorated:
+        raise DeclarationError(
+            f"{where} is {shown}, but column {column.key!r} is nullable. Declare it "
+            f"`| None`, or the column `nullable=False`"
+        )
+
+
+def _value_class(type_: sa.types.TypeEngine[Any]) -> type[Any] | None:
+    """The class of the values a column type yields, or None if that is not known."""
+    if (
+        not type(type_).__module__.startswith("sqlalchemy.")
+        or type_._variant_mapping
+        or getattr(type_, "as_tuple", False)
+    ):
+        return None
+    # `object` is SQLAlchemy's "not stated".
+    return None if type_.python_type is object else type_.python_type
+
+
+def _classes(annotation: Any) -> tuple[type[Any], ...] | None:
+    """The classes whose instances satisfy `annotation`, or None if it cannot be told."""
+    if isinstance(annotation, typing.NewType):
+        return _classes(annotation.__supertype__)
+    if hasattr(annotation, "__value__"):  # `type X = ...`
+        return _classes(annotation.__value__)
+    origin = get_origin(annotation)
+    if origin is typing.Annotated:
+        return _classes(annotation.__origin__)
+    if origin is typing.Literal:
+        return tuple({type(value) for value in get_args(annotation)})
+    if _is_union(annotation):
+        members = [_classes(member) for member in get_args(annotation)]
+        return None if None in members else tuple(c for m in members if m for c in m)
+    found = origin or annotation
+    if not isinstance(found, type) or found in (Any, object) or typing.is_typeddict(found):
+        return None
+    if getattr(found, "_is_protocol", False):
+        return None
+    # As type checkers do, `float` takes an int.
+    return (float, int) if found is float else (found,)
 
 
 def _finish(
