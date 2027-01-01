@@ -21,6 +21,7 @@ import operator
 import types
 import typing
 import uuid
+from collections.abc import Mapping
 from typing import (
     Any,
     ClassVar,
@@ -37,11 +38,10 @@ from sqlalchemy.sql.operators import ColumnOperators
 
 from .errors import DeclarationError
 
-# Where the model class is recorded on its `Table`, for `planner.py`.
+# Where a model is recorded: in the `.info` of the `Table` it declared, and as an
+# annotation on what selecting the model selects. Never on a from clause it only sits
+# over, which other models and plain statements share.
 MODEL_KEY = "rowform_model"
-
-# The same record on a subquery/CTE from `alias(of=...)`, which has no `.info`.
-MODEL_ATTR = "_rowform_model"
 
 _M = TypeVar("_M")
 
@@ -245,9 +245,7 @@ class ModelMeta(type):
             ) from err
 
         columns = {n: f.column for n, f in fields.items()}
-        if selectable is not None:
-            setattr(selectable, MODEL_ATTR, built)
-        elif not abstract:
+        if selectable is None and not abstract:
             table = sa.Table(
                 ns["__tablename__"],
                 built.metadata,
@@ -281,14 +279,20 @@ class ModelMeta(type):
             return type.__getattribute__(cls, key)
 
     def __clause_element__(cls) -> Any:
-        """What lets `sa.select(User)` and `.join(User)` treat the class as its `Table`."""
-        try:
-            return type.__getattribute__(cls, "__table__")
-        except AttributeError:
-            raise DeclarationError(
-                f"{cls.__name__} is abstract (no __tablename__), so it has no table "
-                f"to select from"
-            ) from None
+        """What lets `sa.select(User)` and `.join(User)` treat the class as its `Table`.
+        This class's own: an inherited one yields the base's rows, not this class's.
+        Annotated on first use, as the copy does not follow changes to the `Table`.
+        """
+        own = type.__getattribute__(cls, "__dict__")
+        entity = own.get("__rowform_entity__")
+        if entity is None:
+            if "__table__" not in own:
+                raise DeclarationError(
+                    f"{cls.__name__} is abstract (no __tablename__), so it has no table "
+                    f"to select from"
+                )
+            entity = cls.__rowform_entity__ = _yielding(cls, own["__table__"])
+        return entity
 
 
 class _Spec:
@@ -494,16 +498,24 @@ class Base(metaclass=ModelMeta):
         __column_order__: ClassVar[tuple[str, ...]]
 
 
-def model_for(from_clause: Any) -> type[Any] | None:
-    """The model class a `FromClause` yields rows of, if any: from `Table.info`, the
-    mark `alias(of=...)` leaves, or the aliased element.
+def _yielding(model: type[Any], from_clause: Any) -> Any:
+    """`from_clause` annotated as yielding rows of `model`, as the ORM marks a mapper's
+    table: equal to the original, sharing its columns, and with the model in Core's
+    cache key.
     """
-    info = getattr(from_clause, "info", None)
-    if isinstance(info, dict) and MODEL_KEY in info:
-        return info[MODEL_KEY]
-    marked = getattr(from_clause, MODEL_ATTR, None)
-    if marked is not None:
-        return marked
+    return from_clause._annotate({MODEL_KEY: model})
+
+
+def model_for(from_clause: Any) -> type[Any] | None:
+    """The model class a `FromClause` yields rows of, if any: the one it was selected
+    through, the one that declared the `Table`, or the aliased element's.
+    """
+    for marks in (
+        getattr(from_clause, "_annotations", None),
+        getattr(from_clause, "info", None),
+    ):
+        if isinstance(marks, Mapping) and MODEL_KEY in marks:
+            return marks[MODEL_KEY]
     element = getattr(from_clause, "element", None)
     if element is not None and element is not from_clause:
         return model_for(element)
@@ -546,17 +558,12 @@ def alias(model: type[_M], name: str | None = None, *, of: Any = None) -> type[_
 
     `sa.orm.aliased()` cannot serve: it looks for a `Mapper`. Declared as returning
     `type[_M]` so `mgr.name` and `select(User, mgr)` infer as the model does — the
-    same type-level fiction as `User.id`. `of=` records the model on the from
-    clause itself, not a wrapper, so `of.c.id` and the alias's `.id` stay one column.
+    same type-level fiction as `User.id`. `of=` annotates the from clause rather than
+    wrapping it, so `of.c.id` and the alias's `.id` stay one column; `of` itself is
+    left as it was.
     """
     if of is None:
-        try:
-            table = type.__getattribute__(model, "__table__")
-        except AttributeError:
-            raise DeclarationError(
-                f"{model.__name__} is abstract (no __tablename__), so it has no table to alias"
-            ) from None
-        source = table.alias(name)
+        source = ModelMeta.__clause_element__(typing.cast("ModelMeta", model)).alias(name)
     else:
         if name is not None:
             raise DeclarationError(
@@ -564,8 +571,7 @@ def alias(model: type[_M], name: str | None = None, *, of: Any = None) -> type[_
         )
         source = of
         _require_exact_columns(model, source)
-        setattr(source, MODEL_ATTR, model)
-    return typing.cast("type[_M]", _Alias(model, source))
+    return typing.cast("type[_M]", _Alias(model, _yielding(model, source)))
 
 
 def _require_exact_columns(model: type[Any], from_clause: Any) -> None:

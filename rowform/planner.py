@@ -61,7 +61,9 @@ def plan(stmt: Any, compiled: Any = None) -> Plan:
     entities: list[Entity] = []
     index = 0
     while index < len(columns):
-        matched = _match_model(columns, index, nullable_froms) if index in entity_starts else None
+        matched = None
+        if index in entity_starts:
+            matched = _match_model(entity_starts[index], columns, index, nullable_froms)
         if matched is None:
             entities.append(("column", columns[index]))
             index += 1
@@ -76,12 +78,12 @@ def plan(stmt: Any, compiled: Any = None) -> Plan:
 
 
 def _match_model(
-    columns: list[Any], index: int, nullable_froms: set[int]
+    from_clause: Any, columns: list[Any], index: int, nullable_froms: set[Any]
 ) -> tuple[Entity, int] | None:
-    """Does the from clause selected whole at `index` yield a model, and how wide is it?"""
-    from_clause = getattr(columns[index], "table", None)
-    if from_clause is None:
-        return None
+    """Does `from_clause`, selected whole at `index`, yield a model, and how wide is it?
+    The element as selected, not its columns' `.table`: that is shared by every model
+    over the table.
+    """
     model = model_for(from_clause)
     if model is None:
         return None
@@ -101,7 +103,7 @@ def _match_model(
             return None
         pairs.append((attr, column))
 
-    return ("model", model, pairs, id(from_clause) in nullable_froms), width
+    return ("model", model, pairs, from_clause in nullable_froms), width
 
 
 def _selected(stmt: Any) -> list[Any]:
@@ -138,18 +140,6 @@ def _raw(stmt: Any) -> Any:
     return raw
 
 
-def models_selected(stmt: Any) -> tuple[Any, ...]:
-    """The model each selected from clause yields, in order. `alias(of=...)` records
-    it beside the subquery, where SQLAlchemy's cache key does not see it, so two
-    statements with one key can still differ in this.
-    """
-    return tuple(
-        None if _is_orm(element) else model_for(element)
-        for element in _raw(stmt)
-        if isinstance(element, FromClause)
-    )
-
-
 def _is_orm(element: Any) -> bool:
     """An ORM class in the select list: its table, annotated. It yields columns, as in
     Core, even where a rowform model is declared over the same table.
@@ -157,8 +147,8 @@ def _is_orm(element: Any) -> bool:
     return "parententity" in element._annotations
 
 
-def _entity_starts(stmt: Any) -> set[int]:
-    """Selected-column indices where a whole from clause was selected. Only the raw
+def _entity_starts(stmt: Any) -> dict[int, Any]:
+    """Each from clause selected whole, by the index of its first column. Only the raw
     select list (`_raw_columns`, or `_returning` for a write) can tell a model
     from a hand-listed full column set.
     """
@@ -166,34 +156,36 @@ def _entity_starts(stmt: Any) -> set[int]:
     if raw is None:
         raw = getattr(stmt, "_returning", ()) or ()
 
-    starts: set[int] = set()
+    starts: dict[int, Any] = {}
     index = 0
     for element in raw:
         if isinstance(element, FromClause):
             if not _is_orm(element):
-                starts.add(index)
+                starts[index] = element
             index += len(list(element.exported_columns))
         else:
             index += 1
     return starts
 
 
-def _nullable_froms(stmt: Any, compiled: Any) -> set[int]:
-    """`id()` of every from clause reachable only through an OUTER join; an all-NULL
+def _nullable_froms(stmt: Any, compiled: Any) -> set[Any]:
+    """Every from clause reachable only through an OUTER join; an all-NULL
     run of its columns hydrates to `None` rather than an object full of `None`s.
+    The clauses and not their `id()`s: a table annotated with its model is another
+    object, equal to the table, and the FROM list may hold either.
     """
-    marked: set[int] = set()
+    marked: set[Any] = set()
     # A write with RETURNING has no joins and no `get_final_froms`.
     if not hasattr(stmt, "get_final_froms"):
         return marked
 
-    def leaves(clause: Any, into: set[int]) -> None:
+    def leaves(clause: Any, into: set[Any]) -> None:
         clause = _ungrouped(clause)
         if isinstance(clause, Join):
             leaves(clause.left, into)
             leaves(clause.right, into)
         else:
-            into.add(id(clause))
+            into.add(clause)
 
     def walk(clause: Any) -> None:
         clause = _ungrouped(clause)

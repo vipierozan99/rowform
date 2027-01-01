@@ -82,7 +82,8 @@ class TestDeclaration:
             id: Mapped[int]
             title: Mapped[str]
 
-        assert rf.model_for(AdaBook.__table__) is AdaBook
+        (entity,) = rf.plan(sa.select(AdaBook)).entities
+        assert entity[1] is AdaBook
         assert AdaBook.title is AdaBook.__table__.c.title
 
 

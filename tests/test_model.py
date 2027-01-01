@@ -470,7 +470,7 @@ class TestModelOverASelectable:
 
         assert ActivePerson.__table__ is view
         assert ActivePerson.id is view.c.id
-        assert rf.model_for(view) is ActivePerson
+        assert rf.model_for(view) is None, "the view is left as it was"
         assert Scratch.metadata.tables == {}, "no Table of its own"
         assert ActivePerson(name="a", kind="staff", id=1).id == 1
         (entity,) = rf.plan(sa.select(ActivePerson)).entities
@@ -775,7 +775,7 @@ class TestAlias:
         element = other.__clause_element__()
         assert isinstance(element, sa.Alias)
         assert element.name == "a2"
-        assert element.element is Author.__table__
+        assert element.element == Author.__table__
 
     def test_attributes_are_the_alias_columns(self):
         other = rf.alias(Author, "a2")
@@ -824,15 +824,17 @@ class TestAliasOf:
         sub = sa.select(Author).subquery()
         assert rf.model_for(sub) is None
 
-        rf.alias(Author, of=sub)
-        assert rf.model_for(sub) is Author
+        declared = rf.alias(Author, of=sub)
+        assert rf.model_for(declared.__clause_element__()) is Author
+        assert rf.model_for(sub) is None, "the subquery is left as it was"
 
-    def test_the_mark_lands_on_the_given_from_clause(self):
-        """Not on a wrapper of it: `select(top, newest.c.id)` has to stay one
+    def test_the_alias_is_the_given_from_clause(self):
+        """Not a wrapper of it: `select(top, newest.c.id)` has to stay one
         from clause, or it is a cartesian product."""
         newest = sa.select(Author).limit(5).subquery()
         top = rf.alias(Author, of=newest)
         assert top.id is newest.c.id
+        assert len(sa.select(top, newest.c.id).get_final_froms()) == 1
 
     def test_a_cte_hydrates_as_the_model(self):
         cte = sa.select(Author).cte("recent")
@@ -844,8 +846,8 @@ class TestAliasOf:
     def test_a_union_hydrates_as_the_model(self):
         both = sa.union_all(sa.select(Author), sa.select(Author)).subquery()
         assert rf.model_for(both) is None
-        rf.alias(Author, of=both)
-        assert rf.model_for(both) is Author
+        declared = rf.alias(Author, of=both)
+        assert rf.model_for(declared.__clause_element__()) is Author
 
     def test_an_extra_column_is_refused(self):
         """`select()` expands every column of a from clause, so an extra one
@@ -872,7 +874,7 @@ class TestAliasOf:
         )
 
         first = rf.alias(Author, of=narrowed)
-        assert rf.model_for(narrowed) is Author
+        assert rf.model_for(first.__clause_element__()) is Author
         assert "rk" in str(sa.select(first))
 
     def test_a_select_is_refused(self):

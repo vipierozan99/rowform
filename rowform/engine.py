@@ -30,7 +30,7 @@ from .compile import compile_hydrator
 from .connection import _RUNNING, Connection, _partitions, _Run
 from .drivers import Driver, driver_for
 from .errors import ConfigurationError, UncacheableStatementWarning
-from .planner import models_selected, plan
+from .planner import plan
 from .query import CoreQuery, _statement
 from .reads import R2, R, Reads, Ts
 from .result import keys_for
@@ -64,7 +64,7 @@ class Engine(Reads):
         #: not caught — it runs on the caller's path.
         self.observer = observer
         # Keyed by Core's compiled statement, so a shape goes when Core evicts it.
-        self._plans: weakref.WeakKeyDictionary[Any, dict[Any, _Shape]] = weakref.WeakKeyDictionary()
+        self._plans: weakref.WeakKeyDictionary[Any, _Shape] = weakref.WeakKeyDictionary()
         #: Connections on which a SELECT wrote through a CTE; see `_on`.
         self._writing: weakref.WeakSet[AsyncConnection] = weakref.WeakSet()
         self._root = _hook(engine.sync_engine)
@@ -105,7 +105,7 @@ class Engine(Reads):
     @property
     def cached_statements(self) -> int:
         """How many statement shapes are held: one per statement Core has cached."""
-        return sum(len(per) for per in self._plans.values())
+        return len(self._plans)
 
     # --- writes -------------------------------------------------------------
 
@@ -311,16 +311,12 @@ class Engine(Reads):
             self._observe(run, total, result)
 
     def _shape(self, statement: Any, result: Any) -> _Shape:
-        """How rows of `statement` hydrate, kept per compiled statement Core cached
-        and the models it selects (`alias(of=)` is not in Core's cache key)."""
+        """How rows of `statement` hydrate, kept per compiled statement Core cached:
+        its cache key holds the models selected, which annotate their from clauses."""
         compiled = _context(result).compiled
-        per = self._plans.get(compiled)
-        if per is None:
-            per = self._plans[compiled] = {}
-        models = models_selected(statement)
-        shape = per.get(models)
+        shape = self._plans.get(compiled)
         if shape is None:
-            shape = per[models] = _Shape(statement, compiled, list(result.keys()))
+            shape = self._plans[compiled] = _Shape(statement, compiled, list(result.keys()))
         return shape
 
     def _observe(self, run: _Run, rows: int | None, result: Any) -> None:

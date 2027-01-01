@@ -167,10 +167,10 @@ def authors() -> sa.Subquery:
     return sa.select(Author).subquery("recent")
 
 
-class TestTheDeclaredModelIsNotInTheCacheKey:
-    """`alias(Model, of=subquery)` records the model beside the subquery. Two
-    statements that differ only in that share one cache key; they must not share a
-    row shape.
+class TestTheDeclaredModelIsInTheCacheKey:
+    """`alias(Model, of=subquery)` annotates the subquery, which SQLAlchemy's cache key
+    includes: plans are kept per key, so statements that differ only in the model
+    must not share one.
     """
 
     async def test_a_declared_subquery_after_an_undeclared_one(self, engine):
