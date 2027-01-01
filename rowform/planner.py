@@ -54,6 +54,7 @@ def plan(stmt: Any, compiled: Any = None) -> Plan:
     reads; without one, `get_final_froms()` compiles it again with no dialect,
     which fails on anything only a dialect can render.
     """
+    refuse_orm_classes(stmt)
     columns = _selected(stmt)
     nullable_froms = _nullable_froms(stmt, compiled)
     entity_starts = _entity_starts(stmt)
@@ -134,17 +135,30 @@ def _raw(stmt: Any) -> Any:
     """
     if isinstance(stmt, CompoundSelect):
         return _raw(stmt.selects[0])
+    return _own_raw(stmt)
+
+
+def _own_raw(stmt: Any) -> Any:
+    """`_raw`, but nothing for a compound: its rows are columns whatever its selects
+    name, as in SQLAlchemy."""
     raw = getattr(stmt, "_raw_columns", None)
     if raw is None:
         raw = getattr(stmt, "_returning", ()) or ()
     return raw
 
 
-def _is_orm(element: Any) -> bool:
-    """An ORM class in the select list: its table, annotated. It yields columns, as in
-    Core, even where a rowform model is declared over the same table.
+def refuse_orm_classes(stmt: Any) -> None:
+    """Raise for an ORM class (or an `aliased()` one) selected whole: its table, annotated.
+    The statement is typed by the class, and rowform has only its columns to give.
     """
-    return "parententity" in element._annotations
+    for element in _own_raw(stmt):
+        if "parententity" in element._annotations and isinstance(element, FromClause):
+            name = element._annotations["parententity"].class_.__name__
+            raise PlanError(
+                f"{name} is an ORM class, and rowform does not build ORM instances. "
+                f"Select a rowform model declared over its table (`__table__ = "
+                f"{name}.__table__`), or its columns, or `{name}.__table__` itself."
+            )
 
 
 def _entity_starts(stmt: Any) -> dict[int, Any]:
@@ -152,16 +166,11 @@ def _entity_starts(stmt: Any) -> dict[int, Any]:
     select list (`_raw_columns`, or `_returning` for a write) can tell a model
     from a hand-listed full column set.
     """
-    raw = getattr(stmt, "_raw_columns", None)
-    if raw is None:
-        raw = getattr(stmt, "_returning", ()) or ()
-
     starts: dict[int, Any] = {}
     index = 0
-    for element in raw:
+    for element in _own_raw(stmt):
         if isinstance(element, FromClause):
-            if not _is_orm(element):
-                starts[index] = element
+            starts[index] = element
             index += len(list(element.exported_columns))
         else:
             index += 1

@@ -49,7 +49,7 @@ classifiers = [
 # `compiled.compile_state.froms` (the FROM list the planner reads instead of
 # `get_final_froms()`, which compiles again with no dialect, pinned by
 # `tests/test_planner.py::test_the_compiled_from_list_is_get_final_froms`),
-# `ClauseElement._annotations` (telling an ORM class from its table, pinned by
+# `ClauseElement._annotations` (refusing an ORM class selected whole, pinned by
 # `tests/test_sqla_equivalence.py::test_a_rowform_model_does_not_claim_the_orm_models_select`),
 # `ClauseElement._annotate` and that an annotation is part of the cache key (telling a
 # model from the others over its table, pinned by

@@ -27,6 +27,7 @@ import sqlalchemy as sa
 from conftest import create_all, drop_all, engine_at, pg_url, sqlite_url
 from sqlalchemy import orm
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped
 
 import rowform as rf
@@ -265,6 +266,10 @@ class SaUser(SaBase):
     name: orm.Mapped[str]
     joined: orm.Mapped[dt.date]
 
+    @hybrid_property
+    def shout(self):
+        return self.name + "!"
+
 
 class RfUser(RfBase):
     __table__ = SaUser.__table__
@@ -293,17 +298,75 @@ async def orm_engine(engine):
         await drop_all(engine, SaBase.metadata)
 
 
-async def test_selecting_an_orm_model_yields_cores_column_tuples(orm_engine):
-    """Core has no mapper to build a `SaMaker` with, so neither does rowform."""
-    stmt = sa.select(SaMaker).order_by(SaMaker.id)
+@pytest.mark.parametrize(
+    "stmt",
+    [
+        sa.select(SaUser),
+        sa.select(orm.aliased(SaUser)),
+        sa.select(orm.aliased(SaUser, sa.select(SaUser).subquery())),
+        sa.select(RfUser.id, SaUser),
+        sa.lambda_stmt(lambda: sa.select(SaUser)),
+        sa.update(SaUser).values(name="changed").returning(SaUser),
+    ],
+    ids=["class", "aliased", "aliased-subquery", "beside-a-column", "lambda", "returning"],
+)
+async def test_an_orm_class_selected_whole_is_refused(orm_engine, stmt):
+    """Typed `Select[SaUser]`, it would read as column tuples, and `.scalars()` as ids.
+    Refused before it runs, so a write is not left behind in the caller's transaction."""
+    refused = pytest.raises(rf.PlanError, match=r"SaUser is an ORM class.*SaUser\.__table__")
+    with refused:
+        orm_engine.prepare(stmt)
+    async with orm_engine.begin() as conn:
+        for reads in (orm_engine, conn):
+            with refused:
+                await reads.fetch_all(stmt)
+            with refused:
+                await reads.fetch_one(stmt)
+            with refused:
+                _ = [row async for row in reads.fetch_iter(stmt)]
+            with refused:
+                await reads.execute(stmt)
+            with refused:
+                await reads.scalars(stmt)
+        with refused:
+            await conn.stream(stmt)
+        names = await conn.fetch_all(sa.select(SaUser.name).order_by(SaUser.id))
+    assert names == [user["name"] for user in USERS]
 
-    rows = await orm_engine.fetch_all(stmt)
-    async with orm_engine.sa_engine.connect() as conn:
-        core_rows = (await conn.execute(stmt)).all()
 
-    assert len(rows) == len(MAKERS)
-    assert rows == [tuple(row) for row in core_rows]
-    assert {type(row) for row in rows} == {tuple}
+async def test_what_the_refusal_suggests_works(orm_engine):
+    rows = [tuple(user.values()) for user in USERS]
+    for stmt in (
+        sa.select(SaUser.id, SaUser.name, SaUser.joined).order_by(SaUser.id),
+        sa.select(SaUser.__table__).order_by(SaUser.id),
+    ):
+        assert await orm_engine.fetch_all(stmt) == rows
+
+
+async def test_orm_classes_still_serve_everywhere_else(orm_engine):
+    """Their columns and hybrids, in joins and filters, and beside rowform models."""
+    other = orm.aliased(SaUser)
+    ada = RfUser(**USERS[0])
+    for stmt, expected in [
+        (sa.select(SaUser.shout, SaUser.id).where(SaUser.id == 1), [("ada!", 1)]),
+        (sa.select(other.name).where(other.shout == "ada!"), ["ada"]),
+        (sa.select(RfUser).join(other, other.id == RfUser.id).where(other.id == 1), [ada]),
+        (sa.select(SaUser.name, RfUser).where(SaUser.id == 1), [("ada", ada)]),
+        (sa.select(RfUser, SaUser.shout).where(SaUser.id == 1), [(ada, "ada!")]),
+        (
+            sa.select(other.name, RfUser)
+            .select_from(other)
+            .outerjoin(RfUser, RfUser.id == other.id + 1)
+            .order_by(other.id),
+            [("ada", RfUser(**USERS[1])), ("brian", None)],
+        ),
+        (sa.select(RfUser).where(sa.exists().where(other.id == RfUser.id + 1)), [ada]),
+        (sa.select(sa.func.count()).select_from(SaUser), [2]),
+        (sa.select(sa.select(SaUser).where(SaUser.id == 1).subquery().c.name), ["ada"]),
+        (sa.update(SaUser).values(name="ADA").where(SaUser.id == 1).returning(SaUser.name), ["ADA"]),
+        (sa.update(SaUser).values(name="ada").where(SaUser.id == 1).returning(RfUser), [ada]),
+    ]:
+        assert await orm_engine.fetch_all(stmt) == expected
 
 
 async def test_a_model_over_an_orm_models_table_hydrates(orm_engine):
@@ -312,19 +375,34 @@ async def test_a_model_over_an_orm_models_table_hydrates(orm_engine):
 
 
 async def test_a_rowform_model_does_not_claim_the_orm_models_select(orm_engine):
-    """`RfUser` marks the table `SaUser` selects too; which class was selected decides,
+    """`RfUser` sits over the table `SaUser` selects too; which class was selected decides,
     whichever ran first. Pins the private `parententity` annotation the planner reads."""
     for _ in range(2):
-        orm_rows = await orm_engine.fetch_all(sa.select(SaUser).order_by(SaUser.id))
+        with pytest.raises(rf.PlanError, match="SaUser"):
+            await orm_engine.fetch_all(sa.select(SaUser).order_by(SaUser.id))
         rf_rows = await orm_engine.fetch_all(sa.select(RfUser).order_by(RfUser.id))
-        assert orm_rows == [tuple(user.values()) for user in USERS]
         assert rf_rows == [RfUser(**user) for user in USERS]
 
     other = rf.alias(RfUser, "other")
-    (both,) = await orm_engine.fetch_all(
-        sa.select(other, SaUser).join(SaUser, SaUser.id == other.id).where(other.id == 1)
-    )
-    assert both == (RfUser(**USERS[0]), *USERS[0].values())
+    with pytest.raises(rf.PlanError, match="SaUser"):
+        await orm_engine.fetch_all(
+            sa.select(other, SaUser).join(SaUser, SaUser.id == other.id).where(other.id == 1)
+        )
+
+
+def test_an_orm_class_over_a_rowform_models_table_is_refused_too():
+    """The table names its rowform model, which must not stand in for the ORM's class."""
+
+    class OtherBase(orm.DeclarativeBase):
+        pass
+
+    class OrmMaker(OtherBase):
+        __table__ = RfMaker.__table__
+
+    with pytest.raises(rf.PlanError, match="OrmMaker"):
+        rf.plan(sa.select(OrmMaker))
+    (entity,) = rf.plan(sa.select(RfMaker)).entities
+    assert entity[1] is RfMaker
 
 
 @pytest.mark.parametrize("rowform_first", [True, False])

@@ -30,8 +30,8 @@ from .compile import compile_hydrator
 from .connection import _RUNNING, Connection, _partitions, _Run
 from .drivers import Driver, driver_for
 from .errors import ConfigurationError, UncacheableStatementWarning
-from .planner import plan
-from .query import CoreQuery, _statement
+from .planner import plan, refuse_orm_classes
+from .query import CoreQuery, _returns_rows, _statement
 from .reads import R2, R, Reads, Ts
 from .result import keys_for
 
@@ -261,6 +261,9 @@ class Engine(Reads):
         `yield_per` of a stream. Returns the statement that ran.
         """
         statement = _statement(query)
+        if _returns_rows(statement):
+            # Before it runs: a write refused afterwards would stay in the transaction.
+            refuse_orm_classes(statement)
         run = _Run(self, _caller() if statement is query else None)
         token = _RUNNING.set(run)
         try:
