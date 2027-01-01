@@ -11,6 +11,7 @@ be, erases every field type to `Any` and each `assert_type` below would fail.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import decimal
 import uuid
@@ -375,3 +376,32 @@ async def wide() -> None:
     # Not Any, and the difference is the point: `copy_in` counts rows itself
     # rather than relaying a driver report.
     assert_type(await engine.copy_in(Author.__table__, [{"id": 1}]), int)
+
+
+# --- rf.row() ---------------------------------------------------------------
+@dataclasses.dataclass
+class AuthorCount:
+    name: str
+    books: int
+
+
+@dataclasses.dataclass
+class AuthorWithCount:
+    author: Author
+    books: int
+
+
+assert_type(
+    sa.select(rf.row(AuthorCount, Author.name, sa.func.count())), sa.Select[AuthorCount]
+)
+assert_type(
+    sa.select(Author.id, rf.row(AuthorCount, Author.name, sa.func.count())),
+    sa.Select[int, AuthorCount],
+)
+assert_type(
+    sa.select(rf.row(AuthorWithCount, Author, sa.func.count())), sa.Select[AuthorWithCount]
+)
+assert_type(
+    sa.select(rf.row(AuthorWithCount, rf.alias(Author), sa.func.count())),
+    sa.Select[AuthorWithCount],
+)

@@ -32,6 +32,7 @@ from .errors import (
 from .model import DEFAULT_TYPE_MAP, Base, ModelMeta, alias, mapped_column, model_for
 from .planner import Plan, plan
 from .query import CoreQuery
+from .row import row
 from .view import CreateView, DropView, View, view, views
 
 #: Read by [tool.hatch.version] in pyproject.toml.
@@ -62,6 +63,7 @@ __all__ = [
     "mapped_column",
     "model_for",
     "plan",
+    "row",
     "view",
     "views",
 ]

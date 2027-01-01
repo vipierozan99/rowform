@@ -19,12 +19,12 @@ from sqlalchemy.engine.result import (
 from sqlalchemy.util import await_only
 
 from .errors import PlanError
-from .planner import Plan
+from .planner import Plan, width
 
 
 def keys_for(plan: Plan, names: list[str]) -> list[str]:
-    """Column labels for one statement's rows: a model by its class name, as the ORM
-    does; a scalar by Core's own key for it (`names`, its `Result.keys()`).
+    """Column labels for one statement's rows: a model or `rf.row()` by its class name, as
+    the ORM does; a scalar by Core's own key for it (`names`, its `Result.keys()`).
     """
     if len(names) != len(plan.columns):
         raise PlanError(
@@ -34,9 +34,9 @@ def keys_for(plan: Plan, names: list[str]) -> list[str]:
     keys: list[str] = []
     offset = 0
     for entity in plan.entities:
-        if entity[0] == "model":
+        if entity[0] != "column":
             keys.append(entity[1].__name__)
-            offset += len(entity[2])
+            offset += width(entity)
             continue
         name = names[offset]
         # The compiler deduplicates against a model's columns too, which the row
@@ -80,7 +80,7 @@ def _scalar_source(plan: Plan) -> bool:
     if plan.wrap:
         return False
     entity = plan.entities[0]
-    return entity[0] == "model" and not entity[3]
+    return entity[0] == "row" or (entity[0] == "model" and not entity[3])
 
 
 def _as_rows(plan: Plan, hydrated: list[Any]) -> list[Any]:

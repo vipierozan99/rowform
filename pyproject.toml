@@ -56,6 +56,8 @@ classifiers = [
 # `tests/test_shared_table.py::TestIdentity::test_a_model_has_one_stable_cache_key_of_its_own`),
 # `FromClause._select_iterable`, shadowed on that annotated copy (a partial model
 # selecting only its columns, pinned by `tests/test_partial_model.py`),
+# `ClauseList(_literal_as_text_role=)` and its annotation (`rf.row()`, pinned by
+# `tests/test_row.py`),
 # `TypeEngine._variant_mapping` (not checking an annotation against a type that differs
 # by dialect, pinned by `tests/test_annotation_check.py`),
 # `TypeEngine._cached_bind_processor` (COPY's values, pinned by

@@ -11,6 +11,7 @@ this file proves the bad cases are caught.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 import sqlalchemy as sa
@@ -211,3 +212,16 @@ class Review(Timestamped, kw_only=True):
 # still required.
 Review(dt.datetime(2024, 1, 1), 1)  # pyright: ignore[reportCallIssue]
 Review(id=1)  # pyright: ignore[reportCallIssue]
+
+
+# --- rf.row() ---------------------------------------------------------------
+@dataclasses.dataclass
+class AuthorCount:
+    name: str
+    books: int
+
+
+rf.row(AuthorCount, sa.func.count(), Author.name)  # pyright: ignore[reportArgumentType]
+rf.row(AuthorCount, sa.null(), sa.func.count())  # pyright: ignore[reportArgumentType]
+rf.row(AuthorCount, Author.name)  # pyright: ignore[reportArgumentType]
+rf.row(AuthorCount, Author, sa.func.count())  # pyright: ignore[reportArgumentType]

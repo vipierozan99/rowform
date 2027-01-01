@@ -9,6 +9,7 @@ column by hand stays a tuple of scalars, as it does in SQLAlchemy.
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from sqlalchemy import CompoundSelect, FromClause, FromGrouping, TextClause
@@ -16,11 +17,20 @@ from sqlalchemy.sql.expression import Join
 
 from .errors import PlanError
 from .model import model_for
+from .row import ROW_KEY
 
 # One slot of the output tuple, in select order:
 #   ("model", model_cls, [(attr_name, ColumnElement), ...], nullable)
 #   ("column", ColumnElement)
+#   ("row", cls, [the entities that are its arguments])
 Entity = tuple[Any, ...]
+
+
+def width(entity: Entity) -> int:
+    """How many columns an entity is read from."""
+    if entity[0] == "row":
+        return sum(map(width, entity[2]))
+    return len(entity[2]) if entity[0] == "model" else 1
 
 
 class Plan:
@@ -37,14 +47,15 @@ class Plan:
         self.wrap = len(entities) != 1
 
     def __repr__(self) -> str:
-        # A column by its type, not `str(column)`: that compiles with no dialect.
-        parts = [
-            e[1].__name__ + ("|None" if e[3] else "")
-            if e[0] == "model"
-            else type(e[1].type).__name__
-            for e in self.entities
-        ]
-        return f"<Plan {', '.join(parts)}{'' if self.wrap else ' (unwrapped)'}>"
+        def name(e: Entity) -> str:
+            if e[0] == "row":
+                return f"{e[1].__name__}({', '.join(map(name, e[2]))})"
+            if e[0] == "model":
+                return e[1].__name__ + ("|None" if e[3] else "")
+            # A column by its type, not `str(column)`: that compiles with no dialect.
+            return type(e[1].type).__name__
+
+        return f"<Plan {', '.join(map(name, self.entities))}{'' if self.wrap else ' (unwrapped)'}>"
 
 
 def plan(stmt: Any, compiled: Any = None) -> Plan:
@@ -77,7 +88,46 @@ def plan(stmt: Any, compiled: Any = None) -> Plan:
 
     if not entities:
         raise PlanError("a statement must select at least one column")
-    return Plan(entities, columns)
+    return Plan(_gathered(stmt, entities), columns)
+
+
+def _gathered(stmt: Any, entities: list[Entity]) -> list[Entity]:
+    """`entities` with those an `rf.row()` was given gathered into one."""
+    written = _own_raw(stmt)
+    if not any(ROW_KEY in element._annotations for element in written):
+        return entities
+    remaining = iter(entities)
+
+    def take(element: Any) -> list[Entity]:
+        taken: list[Entity] = []
+        left = sum(map(_width, _opened([element])))
+        while left:
+            entity = next(remaining)
+            taken.append(entity)
+            left -= width(entity)
+        return taken
+
+    out: list[Entity] = []
+    for element in written:
+        cls = element._annotations.get(ROW_KEY)
+        if cls is None:
+            out.extend(take(element))
+        else:
+            out.append(_row(cls, take(element)))
+    return out
+
+
+def _row(cls: type[Any], arguments: list[Entity]) -> Entity:
+    """The count is checked here, once per statement shape, so it fails with no rows too."""
+    try:
+        inspect.signature(cls).bind(*arguments)
+    except TypeError as err:
+        raise PlanError(
+            f"row({cls.__name__}, ...) passes {len(arguments)} positional arguments: {err}"
+        ) from None
+    except ValueError:  # a class with no signature to read
+        pass
+    return ("row", cls, arguments)
 
 
 def _match_model(
@@ -129,7 +179,7 @@ def _selected(stmt: Any) -> list[Any]:
     selected = list(
         stmt.selected_columns if getattr(stmt, "is_select", False) else stmt.exported_columns
     )
-    raw = _raw(stmt)
+    raw = _opened(_raw(stmt))
     if not any(isinstance(element, TextClause) for element in raw):
         return selected
     remaining = iter(selected)
@@ -162,11 +212,24 @@ def _own_raw(stmt: Any) -> Any:
     return raw
 
 
+def _opened(raw: Any) -> list[Any]:
+    """A select list with the arguments of each `rf.row()` in its place."""
+    return [
+        part
+        for element in raw
+        for part in (element.clauses if ROW_KEY in element._annotations else (element,))
+    ]
+
+
+def _width(element: Any) -> int:
+    return len(list(element._select_iterable)) if isinstance(element, FromClause) else 1
+
+
 def refuse_orm_classes(stmt: Any) -> None:
     """Raise for an ORM class (or an `aliased()` one) selected whole: its table, annotated.
     The statement is typed by the class, and rowform has only its columns to give.
     """
-    for element in _own_raw(stmt):
+    for element in _opened(_own_raw(stmt)):
         if "parententity" in element._annotations and isinstance(element, FromClause):
             name = element._annotations["parententity"].class_.__name__
             raise PlanError(
@@ -183,12 +246,10 @@ def _entity_starts(stmt: Any) -> dict[int, Any]:
     """
     starts: dict[int, Any] = {}
     index = 0
-    for element in _own_raw(stmt):
+    for element in _opened(_own_raw(stmt)):
         if isinstance(element, FromClause):
             starts[index] = element
-            index += len(list(element._select_iterable))
-        else:
-            index += 1
+        index += _width(element)
     return starts
 
 

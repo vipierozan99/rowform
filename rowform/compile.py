@@ -8,11 +8,12 @@ function as `__source__`.
 
 from __future__ import annotations
 
+import itertools
 import logging
 from typing import Any
 
 from .errors import PlanError
-from .planner import Plan
+from .planner import Entity, Plan
 
 _LOG = logging.getLogger("rowform")
 
@@ -38,17 +39,23 @@ def compile_hydrator(plan: Plan, width: int) -> Any:
         f"    for {', '.join(field_vars)}, in rows:",
     ]
 
-    slots: list[str] = []
     offset = 0
-    for position, entity in enumerate(plan.entities):
+    positions = itertools.count()
+
+    def slot(entity: Entity) -> str:
+        """Emit what `entity` needs and return the expression for its value."""
+        nonlocal offset
         if entity[0] == "column":
-            slots.append(field_vars[offset])
             offset += 1
-            continue
+            return field_vars[offset - 1]
+
+        position = next(positions)
+        if entity[0] == "row":
+            namespace[f"_c{position}"] = entity[1]
+            return f"_c{position}({', '.join([slot(argument) for argument in entity[2]])})"
 
         _, model_cls, pairs, nullable = entity
         target = f"o{position}"
-        slots.append(target)
         namespace[f"_c{position}"] = model_cls
         mine = field_vars[offset : offset + len(pairs)]
         # A frozen dataclass refuses attribute stores; its own `__init__` goes
@@ -73,7 +80,9 @@ def compile_hydrator(plan: Plan, width: int) -> Any:
             else:
                 lines.append(f"{indent}{target}.{attr} = {field_vars[offset]}")
             offset += 1
+        return target
 
+    slots = [slot(entity) for entity in plan.entities]
     if plan.wrap:
         lines.append(f"        append(({', '.join(slots)},))")
     else:
